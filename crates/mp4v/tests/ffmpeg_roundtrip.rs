@@ -701,6 +701,125 @@ fn reconstruction_matches_ffmpeg_decode() {
     }
 }
 
+// ==================== 全局平移 + 静止宏块：钉「跳过的宏块 MV = (0,0)」 ====================
+
+/// 背景每帧平移 `PAN` 像素；正中**一个 16×16 宏块**静止、且带 4 像素棋盘纹理。
+///
+/// ## 这条钉的是什么
+///
+/// MPEG-4 Part 2 里**不编码的 P 宏块**（`not_coded == 1`）**没有运动矢量数据**，
+/// 解码端按 **`MV = (0,0)`** 做运动补偿 —— 和 H.263 的 P-Skip 不一样（那边隐含
+/// 「MV = 预测值」）。这两条读法会把同一条位流解成完全不同的像素，而**两边都能解、
+/// 都不报错**，只有逐像素比才分得开。
+///
+/// 素材必须让「预测值」与 `(0,0)` **不相等**，否则两种读法给出同一个结果、
+/// 测试永远是绿的：所以四周全在平移（邻居 MV 都是 `(PAN,0)`，中值预测也是它），
+/// 中间那块**自己不动**（`MV = (0,0)`、残差恒 0 → 走跳过路径）。
+///
+/// ⚠️ **静止区必须小到「一个宏块」**：一开始写的是一块 48×48 的贴片，结果它内部
+/// 所有邻居也都是 `(0,0)`，预测值自然就是 `(0,0)` —— **条件写错也照样绿**。
+/// 只有四周邻居全在动、自己不动，才能把两种读法分开。
+///
+/// 棋盘用 4 像素是刻意的：平移 6 像素正好是半个相位，按 `(PAN,0)` 取到的是相反的
+/// 那一格（30 ↔ 210），分叉一眼可见，不会「碰巧一样」。
+///
+/// ## 验过能红
+///
+/// 把编码器的跳过条件从 `mv == (0,0)` 改成 `mv == pred`（就是上面那个 H.263 的读法）
+/// 之后，这条立刻红在「第 1 帧重建与解码结果不同：首个差异在 Y 平面偏移 32」。
+fn pan_frame(t: usize) -> Frame {
+    const PAN: usize = 6;
+    const N: usize = 6;
+    // 静止宏块的位置（宏块对齐：144/16 = 9，112/16 = 7）。
+    const SX: usize = 144;
+    const SY: usize = 112;
+    let (w, h) = (W as usize, H as usize);
+    // 一张比画面宽的固定纹理，按 `t*PAN` 取窗口 —— 纯平移，块内残差恒 0。
+    let tw = w + PAN * (N + 1);
+    let mut tex = vec![0u8; tw * h];
+    for j in 0..h {
+        for i in 0..tw {
+            let cell = ((i / 8) * 3 + (j / 8) * 5) % 7;
+            tex[j * tw + i] = (40 + cell * 25 + ((i + j) % 8) * 3) as u8;
+        }
+    }
+    let mut y = vec![0u8; w * h];
+    for j in 0..h {
+        for i in 0..w {
+            let mut v = tex[j * tw + i + t * PAN];
+            if i >= SX && i < SX + 16 && j >= SY && j < SY + 16 {
+                v = (30 + ((i / 4) % 2) * 180 + ((j / 4) % 2) * 30) as u8;
+            }
+            y[j * w + i] = v;
+        }
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    Frame {
+        width: W,
+        height: H,
+        y,
+        u: vec![128; cw * ch],
+        v: vec![128; cw * ch],
+    }
+}
+
+/// 编码器自己的重建必须与 ffmpeg 解同一帧**逐像素相同** —— 在**有全局平移**的素材上。
+///
+/// 与 `reconstruction_matches_ffmpeg_decode` 的区别就是这一条：那条的素材几乎没有
+/// 整体运动，预测值恒为 `(0,0)`，于是「跳过宏块的 MV 到底是 `(0,0)` 还是预测值」
+/// 这件事**验不出来**（两种读法给出同一个结果）。
+#[test]
+fn skipped_macroblock_means_zero_motion_vector() {
+    if !has_ffmpeg() {
+        eprintln!("SKIP: PATH 上没有 ffmpeg / ffprobe");
+        return;
+    }
+    let frames: Vec<Frame> = (0..6).map(pan_frame).collect();
+    let mut e = Encoder::new(EncoderConfig {
+        width: W,
+        height: H,
+        fps_num: FPS,
+        keyframe_interval: 250,
+        ..Default::default()
+    })
+    .expect("建编码器");
+    let mut es = e.elementary_stream_header();
+    let mut recons: Vec<Vec<u8>> = Vec::new();
+    for f in &frames {
+        es.extend_from_slice(&e.encode_frame(f).expect("编码"));
+        let p = e.reconstruction().expect("编过一帧就该有重建");
+        let mut buf = Vec::with_capacity(p.y.len() + p.u.len() + p.v.len());
+        buf.extend_from_slice(&p.y);
+        buf.extend_from_slice(&p.u);
+        buf.extend_from_slice(&p.v);
+        recons.push(buf);
+    }
+    let path = std::env::temp_dir().join(format!("v2v_mp4v_pan_{}.m4v", std::process::id()));
+    std::fs::write(&path, &es).expect("写");
+    let (got, log) = decode_to_yuv(path.to_str().unwrap());
+    let _ = std::fs::remove_file(&path);
+    for bad in ["error", "corrupt", "invalid", "damaged"] {
+        assert!(!log.to_lowercase().contains(bad), "流里 ffmpeg 报了「{bad}」：\n{log}");
+    }
+
+    let one = (W * H * 3 / 2) as usize;
+    assert_eq!(got.len(), frames.len() * one, "解码出来的帧数不对");
+    for (i, want) in recons.iter().enumerate() {
+        let have = &got[i * one..(i + 1) * one];
+        if want != have {
+            let k = want.iter().zip(have.iter()).position(|(a, b)| a != b).unwrap();
+            let (plane, off) = if k < (W * H) as usize {
+                ("Y", k)
+            } else if k < (W * H + W * H / 4) as usize {
+                ("U", k - (W * H) as usize)
+            } else {
+                ("V", k - (W * H + W * H / 4) as usize)
+            };
+            panic!("第 {i} 帧重建与解码结果不同：首个差异在 {plane} 平面偏移 {off}");
+        }
+    }
+}
+
 /// 判据：`intra_mbs_last`（上一帧走帧内路径的宏块数）在 P 帧里必须**远小于**总数。
 ///
 /// ⚠️ 阈值为什么是「一半」而不是「四分之一」：这条序列上**全搜自己**就产出
