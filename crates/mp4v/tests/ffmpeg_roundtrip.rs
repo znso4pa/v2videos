@@ -456,6 +456,85 @@ fn low_motion_frame(t: usize) -> Frame {
     }
 }
 
+// ==================== 「从任意 I 帧起解 == 整条链解到那里」 ====================
+
+/// **并行解码的前提**：把一串 GOP 切成独立解码单元，每条从自己的 I 帧重新起解，
+/// 解出来的像素必须与「整条链一路解下来」**逐字节相同**。
+///
+/// ## 为什么这条必须存在
+///
+/// `--threads > 1` 时 CLI 的解码池（`crates/v2v-cli/src/lib.rs`）按 GOP 派活、
+/// 每条 GOP 一个全新解码器。要是解码器有**跨 GOP 的状态**（网格没重置、
+/// 参考帧斜着沿用了上一个 GOP 的……），产物会**静默地**和串行版不同 ——
+/// 不报错，只是画面慢慢漂。
+///
+/// ## 判据是逐字节，不是 PSNR
+///
+/// 这类漂移常常只错几个像素，PSNR 掉不到 0.1 dB。逐字节比会在第一个错的
+/// 像素上立刻红，并报出它在哪个平面、哪个偏移。
+#[test]
+fn decoding_from_a_later_i_frame_matches_the_whole_chain() {
+    // 短 GOP（8 帧）：12 帧素材正好切出两段，第二段自己带一个 I 帧。
+    const GOP: usize = 8;
+    let frames: Vec<Frame> = (0..FRAMES).map(test_frame).collect();
+    let cfg = EncoderConfig {
+        width: W,
+        height: H,
+        fps_num: FPS,
+        keyframe_interval: GOP,
+        ..Default::default()
+    };
+    let (es, samples) = encode_raw_es(cfg, &frames);
+    let vol = Vol::parse(&es).expect("VOL");
+    let (y, c) = ((W * H) as usize, (W * H / 4) as usize);
+    let plane_of = |k: usize| -> (&'static str, usize) {
+        if k < y {
+            ("Y", k)
+        } else if k < y + c {
+            ("U", k - y)
+        } else {
+            ("V", k - y - c)
+        }
+    };
+
+    // ---- 基准：一条解码器从头解到尾 ----
+    let mut whole = Decoder::new(vol).expect("解码器");
+    let mut want: Vec<Vec<u8>> = Vec::new();
+    for s in &samples {
+        let f = whole.decode(s).expect("解一帧");
+        want.push(planes_bytes(&f));
+    }
+
+    // ---- 候选：每段一条全新解码器，从该段的 I 帧起解 ----
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    for chunk in samples.chunks(GOP) {
+        let mut d = Decoder::new(vol).expect("解码器");
+        for s in chunk {
+            got.push(planes_bytes(&d.decode(s).expect("解一帧")));
+        }
+    }
+
+    assert_eq!(got.len(), want.len(), "两边的帧数不一样");
+    for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
+        if a != b {
+            let k = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap();
+            let (plane, off) = plane_of(k);
+            panic!(
+                "第 {i} 帧：分段解码与整条链不同（首个差异在 {plane} 偏移 {off}）"
+            );
+        }
+    }
+}
+
+/// 一帧的平面按 `Y | U | V` 摊平成一个 `Vec`（比对用）。
+fn planes_bytes(f: &Frame) -> Vec<u8> {
+    let mut v = Vec::with_capacity(f.y.len() + f.u.len() + f.v.len());
+    v.extend_from_slice(&f.y);
+    v.extend_from_slice(&f.u);
+    v.extend_from_slice(&f.v);
+    v
+}
+
 // ==================== P 帧 ====================
 
 /// 一个 **I+P 序列**要同时满足三件事，缺一不可：

@@ -587,6 +587,22 @@ pub struct ConvertOptions {
     /// ⚠️ 两种容器的**默认含义不同**：`.wmv` 的默认是 250（有小 GOP）；
     /// `.mp4` 的默认是 0（**全 I 帧**，文件大但每帧都能独立解）。
     /// 给 `.mp4` 传个非零值就会真的编 P 帧 —— 低运动素材能压到 1/10 左右。
+    ///
+    /// ## 为什么默认是 50 而不是 250（2026-11-30 实测）
+    ///
+    /// **`--threads > 1` 时并行度上限就是 GOP 数**（每个 GOP 一个独立编码器）。
+    /// 250 帧的 GOP 在 500 帧样本上只有 2 个 GOP —— 8 线程等于白开。
+    ///
+    /// | `-g` | 1 线程 | 8 线程 | 加速 | 体积 |
+    /// |---|---:|---:|---:|---:|
+    /// | 250 | 3.67 s | 3.22 s | 1.14× | 10.23 MB |
+    /// | 100 | 3.33 s | 1.81 s | 1.84× | 10.31 MB（+0.8%） |
+    /// | **50** | 3.80 s | **1.39 s** | **2.73×** | 10.47 MB（+2.3%） |
+    /// | 25 | 3.82 s | 1.18 s | 3.24× | 10.79 MB（+5.5%） |
+    ///
+    /// 取 50：相对 250 **快 2.64×** 而体积只多 **2.3%**（I 帧每 2 秒一个，
+    /// 播放器 seek 也更细）。25 再多 3 个百分点体积只换来 1.18×，不划算。
+    /// **想换回省体积的旧行为就显式给 `-g 250`。**
     pub keyframe_interval: usize,
     /// 转完把输出**解码回来**与源帧比 PSNR（慢一倍，但能证明「转出来的东西真能放」）。
     ///
@@ -667,7 +683,8 @@ impl Default for ConvertOptions {
         Self {
             qscale: 6,
             format: OutputFormat::Asf,
-            keyframe_interval: 250,
+            // 50 而不是 250：并行度上限就是 GOP 数，见 `keyframe_interval` 的说明。
+            keyframe_interval: 50,
             verify: true,
             max_frames: None,
             copy_audio: true,
@@ -2610,6 +2627,11 @@ fn convert_to_mp4(
     // - **WMV1 / WMV2**：WMV2 挂着 `IntraX8.prediction_table`（上游只在初始化清一次、
     //   **跨帧累积**），新解码器是全零表，j_type 流会解出不同像素；WMV1 的 `bit_rate`
     //   有可能不在 I 帧上出现（`br == 0` 时延续旧值）—— 两者都没有可验证的流，串行。
+    // - **mp4v（MPEG-4 Part 2）**：等价性已验（`crates/mp4v/tests/ffmpeg_roundtrip.rs`
+    //   的 `decoding_from_a_later_i_frame_matches_the_whole_chain`，逐字节 0 差），
+    //   但**不开**：实测比串行还慢（500 帧 8 线程，串行 1.36 s vs 池 1.45~1.81 s）。
+    //   原因和 MP43 那条一样 —— 解码只占这条链路 25%，而它**本来就在主线程上与
+    //   编码 worker 重叠着跑**，抽核出来建池只是把重叠变成排队。
     let dec_can_parallel = track.fourcc == WMV3;
     let par_decode = opts.threads > 1 && dec_can_parallel && gop_len > 1;
     let n_dec = if par_decode { (opts.threads / 4).max(1) } else { 0 };
