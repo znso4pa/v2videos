@@ -642,18 +642,6 @@ impl FrameHeader {
 
         let mut b = None;
         if pict_type == PictType::B && !bi_type {
-            let trace = std::env::var_os("V2V_HDR_TRACE").is_some();
-            if trace {
-                eprintln!(
-                    "[hdr] B 起点 pos={} bfidx={} bf={} bi={} pq={} halfpq={}",
-                    r.bit_pos(),
-                    bfraction_lut_index,
-                    bfraction,
-                    bi_type,
-                    pq,
-                    halfpq
-                );
-            }
             // B 帧的帧级 MV 模式**只有两种**，直接 1 位读出来 —— 不走 `MV_PMODE_TABLE`
             // （那张表是 P 帧的，5 项里有 4MV / 亮度补偿，B 帧一个都不许有）。
             let mv_mode = if r.bit()? != 0 {
@@ -668,26 +656,8 @@ impl FrameHeader {
             // 顺手把 B 帧的值写进状态，下一个 P 帧的 `qs_last` 就会指向一个 B 帧 —— 错得很安静。
 
             // 顺序：直接预测位平面 → 跳过位平面 → 码表 → 量化变化 → 变换类型。
-            if trace {
-                eprintln!("[hdr]   mv_mode 读完 pos={}", r.bit_pos());
-            }
-            let direct_plane = bitplane::decode(r, mb_width, mb_height).map_err(|e| {
-                if trace {
-                    eprintln!("[hdr]   direct plane 失败: {e}");
-                }
-                e
-            })?;
-            if trace {
-                eprintln!(
-                    "[hdr]   direct plane 读完 pos={} imode={:?}",
-                    r.bit_pos(),
-                    direct_plane.imode
-                );
-            }
+            let direct_plane = bitplane::decode(r, mb_width, mb_height)?;
             let skip_plane = bitplane::decode(r, mb_width, mb_height)?;
-            if trace {
-                eprintln!("[hdr]   skip plane 读完 pos={}", r.bit_pos());
-            }
             let mv_table_index = r.u(2)? as u8;
             let cbptab = r.u(2)? as u8;
             let dquant = if seq.dquant != 0 {
@@ -695,9 +665,6 @@ impl FrameHeader {
             } else {
                 None
             };
-            if trace {
-                eprintln!("[hdr]   dquant 读完 pos={} dq={:?}", r.bit_pos(), dquant);
-            }
             let (ttmbf, tt) = if seq.vstransform {
                 let ttmbf = r.bit()? != 0;
                 let tt = if ttmbf {

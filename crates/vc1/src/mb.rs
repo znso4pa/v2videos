@@ -560,34 +560,6 @@ impl Ctx<'_, '_> {
         self.mbp.cbp[mb_pos] = block_cbp;
         self.mbp.ttblk[mb_pos] = block_tt;
         self.mbp.is_intra[mb_pos] = block_intra;
-        // 临时探针（排查完即删）。
-        {
-            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *F.get_or_init(|| std::env::var_os("V2V_P_DBG").is_some()) {
-                let d = |i: usize| -> i16 {
-                    if i < 4 {
-                        self.grids.dc_luma[self.blk(mbx, mby, i)]
-                    } else {
-                        self.grids.dc_chroma[self.cblk(mbx, mby, i - 4)]
-                    }
-                };
-                eprintln!(
-                    "PMB {mbx} {mby} fourmv={} skip={} intra={} cbp={} bintra={} mq={} dc={},{},{},{},{},{}",
-                    fourmv as u8,
-                    skipped as u8,
-                    (block_intra != 0) as u8,
-                    block_cbp,
-                    block_intra,
-                    mquant,
-                    d(0),
-                    d(1),
-                    d(2),
-                    d(3),
-                    d(4),
-                    d(5)
-                );
-            }
-        }
         Ok(())
     }
 
@@ -629,17 +601,6 @@ impl Ctx<'_, '_> {
 
     /// `vc1_b_mc()`：按方向做运动补偿。
     fn b_mc(&mut self, mbx: usize, mby: usize, direct: bool, mvtype: BmvType) {
-        // 临时探针（排查完即删）。
-        {
-            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *F.get_or_init(|| std::env::var_os("V2V_B_DBG").is_some()) {
-                let xy = self.blk(mbx, mby, 0);
-                eprintln!(
-                    "MC {mbx},{mby} direct={direct} type={mvtype:?} f={:?} b={:?}",
-                    self.grids.mv[xy], self.grids.mv_bwd[xy]
-                );
-            }
-        }
         if direct || mvtype == BmvType::Interpolated {
             // 前向先写进帧，后向再与它平均（上游 `mc_1mv(0)` + `interp_mc()`）。
             self.mc_1mv_dir(mbx, mby, 0, false);
@@ -656,22 +617,7 @@ impl Ctx<'_, '_> {
     /// **「直接预测位 + 跳过位 + MVDATA + 一个 012 的方向码」**四样拼出来的。
     /// 后半段（系数、逆变换、写像素）与 P 帧一模一样，所以复用同一批函数。
     fn decode_b_mb(&mut self, mbx: usize, mby: usize) -> Result<()> {
-        // 临时探针：`V2V_B_DBG=1` 时把每个宏块的决定打出来（排查完即删）。
-        let dbg = {
-            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *F.get_or_init(|| std::env::var_os("V2V_B_DBG").is_some())
-        };
-        if !dbg {
-            return self.decode_b_mb_inner(mbx, mby);
-        }
-        let xy = self.blk(mbx, mby, 0);
-        let r = self.decode_b_mb_inner(mbx, mby);
-        eprintln!(
-            "MB {mbx},{mby} f={:?} b={:?} q={} intra={}",
-            self.grids.mv[xy], self.grids.mv_bwd[xy], self.mbp.qscale[self.mbidx(mbx, mby)],
-            self.grids.mb_type[xy],
-        );
-        r
+        self.decode_b_mb_inner(mbx, mby)
     }
 
     fn decode_b_mb_inner(&mut self, mbx: usize, mby: usize) -> Result<()> {
@@ -1136,21 +1082,6 @@ impl Ctx<'_, '_> {
             }
         }
         let (pred, mut dir) = self.p_pred_dc(mbx, mby, n, quant);
-        // 临时探针（排查完即删）。
-        {
-            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *F.get_or_init(|| std::env::var_os("V2V_DC_DBG").is_some()) {
-                let (a, b, c) = self.dc_abc(mbx, mby, n);
-                eprintln!(
-                    "DC {mbx} {mby} n={n} diff={dcdiff} pred={pred} dir={dir} aav={} cav={} abc=({a},{b},{c}) q1={} qs={:?}",
-                    self.a_avail as u8,
-                    self.c_avail as u8,
-                    self.mbp.qscale[self.mbidx(mbx, mby)],
-                    &self.mbp.qscale[self.mbidx(mbx, mby).saturating_sub(1)
-                        ..(self.mbidx(mbx, mby) + 1).min(self.mbp.qscale.len())]
-                );
-            }
-        }
         dcdiff += pred;
         self.set_dc(mbx, mby, n, dcdiff as i16);
         // 亮度与色度各用各的定标（`pq >= 9` 时两者不同，见 `C_DC_SCALE`）。

@@ -331,13 +331,6 @@ impl Decoder {
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<usize> {
         let mut r = BitReader::new(data);
         let hdr = FrameHeader::parse_from(&mut r, &self.seq, self.mb_width, self.mb_height, &mut self.state)?;
-        // 临时探针（排查完即删）。
-        if std::env::var_os("V2V_PQ_DBG").is_some() {
-            eprintln!(
-                "FQ {:?} pq={} pqidx={} ovl={} lf={} rnd={}",
-                hdr.pict_type, hdr.pq, hdr.pqindex, self.seq.overlap, self.seq.loop_filter, hdr.rnd
-            );
-        }
         let mb_stride = self.mb_width + 1;
         let b8_stride = self.mb_width * 2 + 1;
 
