@@ -11,6 +11,7 @@
 //!   -o, --out-dir <DIR>   输出目录（默认：输入所在目录）
 //!   -q, --qscale <1..31>  量化尺度（默认 6；越大越小越糊）
 //!       --threads <N>     编码线程数（默认 1）
+//!       --fast            等价于 `--threads <本机并行度>`（一条命令要快）
 //!       --mp4             输出 MP4（MPEG-4 Part 2）；默认是 WMV（MP43 in ASF）
 //!       --video-bitrate N 只对 --mp4 有效：视频目标码率（bit/s），逐帧调 qscale 去够它
 //!       --fps <N>         只对 --mp4 有效：VOL 里声明的帧率（默认从时间戳推）
@@ -66,6 +67,9 @@ v2v —— 批量转码（纯 Rust：解封装 → 解码 → 编码 → 封装�
                         所以仍是串行（与编码 worker 重叠着跑）；WMV1/WMV2 有跨帧状态，不开。
                         并行度上限是 **GOP 数**——短视频或默认大 GOP 下 GOP 数 < 线程数时
                         加速封顶（要更多并行就把 `-g` 调小或喂长视频）。AAC 仍按声道并行。
+      --fast            等价于 `--threads <本机并行度>`——要「快」不必自己数核。
+                        `.wmv` 产物仍与 1 线程逐字节相同（确定）；`.mp4` 是 opt-in 的
+                        「不保证逐字节可复现」（同 `--threads`）。显式 `--threads` 优先。
       --trellis         .mp4 的帧间系数级 RD（默认关）。慢，但平坦频谱内容（噪声 /
                         高频细节）上画质更好 —— 它是「省一位 vs 多一份失真」的 DP 选择
       --video-bitrate N .mp4 的**视频**目标码率（bit/s；也可写 500k / 1.5M）。
@@ -486,6 +490,9 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
     let mut opts = ConvertOptions::default();
     let mut out_dir: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
+    // `--fast` 只是「把线程数设成本机并行度」的糖；显式 `--threads` 优先于它。
+    let mut fast = false;
+    let mut threads_set = false;
 
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -523,7 +530,9 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
                     return Err("--threads 要正整数".into());
                 }
                 opts.threads = v;
+                threads_set = true;
             }
+            "--fast" => fast = true,
             "--video-bitrate" => {
                 let v = it.next().ok_or("--video-bitrate 后面要跟数字")?;
                 let n = parse_bitrate(v)?;
@@ -566,6 +575,15 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
             }
             _ => inputs.push(PathBuf::from(a)),
         }
+    }
+
+    if fast && !threads_set {
+        // 本机并行度（`available_parallelism` 已经考虑了 cgroup/亲和性）。
+        // 并行度上限本来就是 GOP 数，短视频/大 GOP 下多起的 worker 会自己空转，无害。
+        opts.threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
     }
 
     if inputs.is_empty() {
