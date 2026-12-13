@@ -12,8 +12,18 @@ license = "LGPL-2.1-or-later"
 repository = "https://github.com/znso4pa/v2videos"
 
 [profile.release]
-# 单个 codegen unit：解码的内层循环跨函数（IDCT / MC / 位读取）互相内联之后
-# 才压得动边界检查。实测 VC-1 解码快 **9%**（1080p，21.54 → 19.6 ms/帧那一段）。
-# 代价是 release 编译变慢（少了跨 CGU 并行），所以只影响 `--release`，
-# 日常 `cargo test` / `cargo build`（debug）不受影响。
-codegen-units = 1
+# 跨 crate 的 **thin LTO + 16 个 codegen unit**。
+#
+# 历史：早先只有 `codegen-units = 1`（无 LTO），为让**同一个 crate 内**的 IDCT / MC /
+# 位读取互相内联、压掉边界检查（实测 VC-1 解码快 9%）。但 `codegen-units=1` 管不到
+# **跨 crate**：热点 kernel 住在 `v2v-kernel`，却被 `mp4v` / `msmpeg4` / `vc1` 跨 crate
+# 调用 —— 不开 LTO 就是真实函数调用（`sample` 里能直接看到 `bitwriter::put` /
+# `idct_row` / `put_pixels` 这些独立帧）。
+#
+# 2026-12-14 实测（360p MP43→mp4v 转码，best-of-6、两版交替跑）：
+#   - fat LTO + cgu=1：单线程 +7%，但 **4 线程 −17%**（过度内联把热循环撑爆 i-cache）。
+#   - thin LTO + cgu=16：单线程 +1.6%、2 线程 +3%、**4 线程 +8.4%**；解码为主的路径
+#     也 +2.9%（没退化）；release 构建从 ~2 分钟降到 ~20 秒。**取这个。**
+# 详见 README §10.7。
+lto = "thin"
+codegen-units = 16
