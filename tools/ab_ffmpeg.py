@@ -12,6 +12,10 @@
   是同一份。
 - **同 qscale / 同 GOP**：`v2v convert -q Q -g G` vs `ffmpeg -c:v mpeg4 -q:v Q -bf 0 -g G`。
   `-bf 0` 是必须的 —— 本仓编码器没有 B 帧，放开 B 帧等于换了个编码器在比。
+- **同量化器家族**：`ffmpeg ... -mpeg_quant 1`（默认）。我们编码器默认是 **MPEG 型 CSF
+  量化**，ffmpeg 的 mpeg4 默认却是 **H.263 平坦量化**。拿我们自己也没在用的那个去比，
+  在噪声这类「各频带能量相近」的素材上会凭空落后 0.8~2 dB（见 README §7 的 2026-12-14
+  复测）。默认对齐；要看对 ffmpeg 默认口径的差距就传 `--ff-mpeg-quant 0`。
 - **不比音频**：两侧都 `--no-audio` / `-an`。AAC 的质量口径（PEAQ/SNR）与视频不是
   一把尺子，混在一张表里会让人误读。
 - **速度**：`reps` 次取**最快**（机器抖动只会让它变慢，不会变快）。我们的
@@ -128,6 +132,9 @@ def main():
     ap.add_argument("--out", help="把结果写成 TSV 到这个路径")
     ap.add_argument("--trellis", action="store_true",
                     help="给我们那一侧加 --trellis（帧间系数级 RD，默认关）")
+    ap.add_argument("--ff-mpeg-quant", type=int, default=1, choices=(0, 1),
+                    help="ffmpeg 侧的 -mpeg_quant（默认 1，与我们默认的 MPEG 型量化一致；"
+                         "设 0 是用 ffmpeg 的默认 H.263 平坦量化）")
     args = ap.parse_args()
 
     for tool in ("ffmpeg", "ffprobe"):
@@ -164,9 +171,15 @@ def main():
 
             # `-threads 1`：ffmpeg 的 VC-1 解码默认开帧级多线程，不钉住它，
             # 「我们慢 5 倍」里有一半是「它用了 4 个核」—— 那是比机器，不是比实现。
+            #
+            # `-mpeg_quant 1`：我们默认是 **MPEG 型量化的 CSF 矩阵**，而 ffmpeg 的 mpeg4
+            # 默认是 **H.263 平坦量化**。两者不是一个量化器 —— 拿我们 MPEG 去比它 H.263，
+            # 在「噪声」这类每个频带能量相近的素材上会凭空落后（H.263 平坦量化按 MSE 更优，
+            # 同体积高 0.8~2 dB；见 README §7 的 2026-12-14 复测）。默认对齐成同家族。
             ff_cmd = ["ffmpeg", "-v", "error", "-threads", "1", "-i", src, "-an",
                       "-c:v", "mpeg4", "-q:v", str(args.qscale), "-bf", "0",
-                      "-g", str(args.gop), "-threads", "1", "-y", theirs]
+                      "-g", str(args.gop), "-mpeg_quant", str(args.ff_mpeg_quant),
+                      "-threads", "1", "-y", theirs]
             t_ff = timed(ff_cmd, args.reps)
 
             n_ours, sz_ours = frames_and_size(ours)
