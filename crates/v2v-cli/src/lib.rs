@@ -636,8 +636,9 @@ pub struct ConvertOptions {
     /// `.wmv` 的产物仍与 1 线程**逐字节相同**；`.mp4` 不相同（GOP 边界重置运动估计
     /// 与码控，差几个字节到几十 KB），质量基本不变。
     ///
-    /// **并行解码**只对 `.mp4` + **WMV3 输入**开：每条 GOP 一条全新解码器、从 I 帧独立解
-    /// （前提「从 I 帧起解 == 整条链」由 `v2v-vc1` 的 `gop_start` 测试钉着）。
+    /// **并行解码**对 `.mp4` 和 `.wmv` **两条路** + **WMV3 输入**都开：每条 GOP 一条全新
+    /// 解码器、从 I 帧独立解（前提「从 I 帧起解 == 整条链」由 `v2v-vc1` 的 `gop_start` 测试钉着）。
+    /// `.wmv` 路上解码池占 `n_dec` 个核、剩下给编码 worker；产物仍与 1 线程逐字节相同。
     /// MP43 也验证过等价（`v2v-msmpeg4` 的 `gop_start`），但**开着更慢**（解码只有 VC-1 的
     /// 1/3 工作量，串行解码本来就与编码 worker 重叠），所以没开；WMV1/WMV2 的跨帧状态
     /// （WMV2 的 `IntraX8.prediction_table`）会让新解码器解出不同像素，更不开。
@@ -1457,11 +1458,23 @@ fn convert_to_asf(
     // 所以：`--threads 1`（下面那条串行老路）必须始终是第一等的，
     // 它是唯一在「只有一个编码器」时也成立的形状；并行只是**可选加速**，不是架构。
     if opts.threads > 1 {
-        let nthreads = opts.threads;
         let gop_len = if opts.keyframe_interval == 0 {
             1
         } else {
             opts.keyframe_interval
+        };
+        // WMV3 + threads>1：解码也并行（见下面解码池）。解码池占 `n_dec` 个核、剩下的给
+        // 编码 worker（不超订）—— 同 `.mp4` 那条路的配比（解码 2 路就压到编码之下）。
+        let par_decode = track.fourcc == WMV3 && gop_len > 1;
+        let n_dec = if par_decode {
+            2.min(opts.threads.saturating_sub(1).max(1))
+        } else {
+            0
+        };
+        let nthreads = if par_decode {
+            opts.threads.saturating_sub(n_dec).max(1)
+        } else {
+            opts.threads
         };
         let cfg = EncoderConfig {
             qscale: opts.qscale,
@@ -1540,7 +1553,99 @@ fn convert_to_asf(
             workers.push(std::thread::spawn(move || work(&jrx, &rtx)));
         }
 
-        // 主线程：解封装 + 解码 → 攒够一个 GOP 就发出去；音频载荷先按序收着。
+        // ---- WMV3 + `threads>1`：把 VC-1 解码也并行（解码池）----
+        //
+        // 这条路上编码已按 GOP 并行，但解码原先压在**主线程** —— 实测 `--fast`
+        // （8 线程）下主线程的 VC-1 解码成了临界路径（编码 worker 只有 ~59% 忙）。
+        // 解法照 `.mp4` 那条路：按**源关键帧**切 GOP 派给解码池，每条 GOP 一把全新
+        // 解码器（`crates/vc1/tests/gop_start.rs` 证「从任意 I 帧起解 == 整条链」），
+        // collector 按轮转顺序收、再按**编码器的 GOP 长度**重新切块送编码 worker。
+        // 每个样本恰一帧（VC-1 软解、无重排），所以 `seq` 仍由主线程按写入顺序给。
+        let mut dec_txs: Vec<std::sync::mpsc::SyncSender<Vec<(usize, Vec<u8>, u32)>>> = Vec::new();
+        let mut dec_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let mut collector: Option<std::thread::JoinHandle<std::result::Result<usize, String>>> =
+            None;
+        if par_decode {
+            let extra = track.extra.clone();
+            let mut res_rxs = Vec::new();
+            for _ in 0..n_dec {
+                let extra = extra.clone();
+                let (dtx, drx) = std::sync::mpsc::sync_channel::<Vec<(usize, Vec<u8>, u32)>>(2);
+                let (rtx2, rrx2) = std::sync::mpsc::sync_channel::<
+                    std::result::Result<Vec<(usize, Frame, u32)>, String>,
+                >(2);
+                res_rxs.push(rrx2);
+                dec_txs.push(dtx);
+                dec_workers.push(std::thread::spawn(move || {
+                    while let Ok(gop) = drx.recv() {
+                        let r = (|| -> std::result::Result<Vec<(usize, Frame, u32)>, String> {
+                            let seqh =
+                                v2v_vc1::SeqHeader::parse(&extra).map_err(|e| e.to_string())?;
+                            let mut d = v2v_vc1::Decoder::new(seqh, w, h)
+                                .map_err(|e| e.to_string())?;
+                            let mut out = Vec::with_capacity(gop.len());
+                            for (seq, data, pts) in gop {
+                                d.decode_frame(&data).map_err(|e| e.to_string())?;
+                                let f = d.frame();
+                                out.push((
+                                    seq,
+                                    Frame {
+                                        width: f.width,
+                                        height: f.height,
+                                        y: f.y,
+                                        u: f.u,
+                                        v: f.v,
+                                    },
+                                    pts,
+                                ));
+                            }
+                            Ok(out)
+                        })();
+                        let failed = r.is_err();
+                        if rtx2.send(r).is_err() || failed {
+                            break;
+                        }
+                    }
+                }));
+            }
+            let jtx_c = jtx.clone();
+            collector = Some(std::thread::spawn(
+                move || -> std::result::Result<usize, String> {
+                    let mut batch: Vec<(u32, Frame, usize)> = Vec::with_capacity(gop_len);
+                    let mut n_gop_c = 0usize;
+                    let mut cur = 0usize;
+                    loop {
+                        match res_rxs[cur].recv() {
+                            Ok(Ok(gop)) => {
+                                for (seq, frame, pts) in gop {
+                                    batch.push((pts, frame, seq));
+                                    if batch.len() >= gop_len {
+                                        jtx_c
+                                            .send((n_gop_c, std::mem::take(&mut batch)))
+                                            .map_err(|_| "视频 worker 池提前退出".to_string())?;
+                                        n_gop_c += 1;
+                                        batch = Vec::with_capacity(gop_len);
+                                    }
+                                }
+                                cur = (cur + 1) % n_dec;
+                            }
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => break,
+                        }
+                    }
+                    if !batch.is_empty() {
+                        jtx_c
+                            .send((n_gop_c, batch))
+                            .map_err(|_| "视频 worker 池提前退出".to_string())?;
+                        n_gop_c += 1;
+                    }
+                    Ok(n_gop_c)
+                },
+            ));
+        }
+
+        // 主线程：解封装 + 解码（par_decode 时只派发样本、解码在池里）→ 攒够一个 GOP 就发出去；
+        // 音频载荷先按序收着。
         //
         // ⚠️ `seq` 是**写入顺序的全局序号**，不是 pts。并行这条路最后要按它归并，
         // 因为串行那条路写的是**源样本展开顺序**：一个视频包可能含好几帧，音频样本
@@ -1549,7 +1654,9 @@ fn convert_to_asf(
         // 结果 `--threads 2` 的 `.wmv` 与串行**大小都不同**（包结构变了）。
         let mut audio_buf: Vec<(u32, Vec<u8>, usize)> = Vec::new();
         let mut gop: Vec<(u32, Frame, usize)> = Vec::new();
+        let mut sample_gop: Vec<(usize, Vec<u8>, u32)> = Vec::with_capacity(gop_len);
         let mut n_gop = 0usize;
+        let mut sample_gop_seq = 0usize;
         let mut seq = 0usize;
         while let Some(s) = demux.next()? {
             if Some(s.stream) == audio_num {
@@ -1564,6 +1671,29 @@ fn convert_to_asf(
                 continue;
             }
             if s.stream != vnum {
+                continue;
+            }
+            if par_decode {
+                // 派发样本 GOP：新 GOP 从**源关键帧**起（每条 GOP 一把全新解码器）。
+                if s.key_frame && !sample_gop.is_empty() {
+                    let g = std::mem::take(&mut sample_gop);
+                    dec_txs[sample_gop_seq % n_dec]
+                        .send(g)
+                        .map_err(|_| Error::Unsupported("解码 worker 池提前退出".into()))?;
+                    sample_gop_seq += 1;
+                    sample_gop = Vec::with_capacity(gop_len);
+                }
+                let pts = u32::try_from(s.timestamp_ms.max(0)).map_err(|_| {
+                    Error::Unsupported(format!("时间戳 {} ms 超出 u32", s.timestamp_ms))
+                })?;
+                sample_gop.push((seq, s.data, pts));
+                seq += 1;
+                frames += 1;
+                if let Some(max) = opts.max_frames {
+                    if frames >= max {
+                        break;
+                    }
+                }
                 continue;
             }
             // 一包可能出 0 帧（H.264 在等参考帧）也可能出多帧 —— 逐帧派活。
@@ -1587,31 +1717,51 @@ fn convert_to_asf(
                 }
             }
         }
-        // 解码器的尾巴（H.264 的重排缓冲）也要派出去 —— 不 flush 会整块丢。
-        // ⚠️ 但 `--max-frames` 仍然有效：缓冲里那十几帧不能全灌出去。
-        for (frame, fpts) in dec.flush()? {
-            if let Some(max) = opts.max_frames {
-                if frames >= max {
-                    break;
+        if par_decode {
+            if !sample_gop.is_empty() {
+                dec_txs[sample_gop_seq % n_dec]
+                    .send(std::mem::take(&mut sample_gop))
+                    .map_err(|_| Error::Unsupported("解码 worker 池提前退出".into()))?;
+            }
+            drop(dec_txs);
+            drop(jtx);
+            match collector.take().unwrap().join() {
+                Ok(Ok(n)) => n_gop = n,
+                Ok(Err(e)) => return Err(Error::Unsupported(format!("解码失败: {e}"))),
+                Err(_) => return Err(Error::Unsupported("解码采集线程 panic".into())),
+            }
+            for h in dec_workers {
+                if h.join().is_err() {
+                    return Err(Error::Unsupported("解码 worker 线程 panic".into()));
                 }
             }
-            let pts = u32::try_from(fpts.max(0))
-                .map_err(|_| Error::Unsupported(format!("时间戳 {fpts} ms 超出 u32")))?;
-            gop.push((pts, frame, seq));
-            seq += 1;
-            frames += 1;
-            if gop.len() >= gop_len {
-                jtx.send((n_gop, std::mem::take(&mut gop)))
+        } else {
+            // 解码器的尾巴（H.264 的重排缓冲）也要派出去 —— 不 flush 会整块丢。
+            // ⚠️ 但 `--max-frames` 仍然有效：缓冲里那十几帧不能全灌出去。
+            for (frame, fpts) in dec.flush()? {
+                if let Some(max) = opts.max_frames {
+                    if frames >= max {
+                        break;
+                    }
+                }
+                let pts = u32::try_from(fpts.max(0))
+                    .map_err(|_| Error::Unsupported(format!("时间戳 {fpts} ms 超出 u32")))?;
+                gop.push((pts, frame, seq));
+                seq += 1;
+                frames += 1;
+                if gop.len() >= gop_len {
+                    jtx.send((n_gop, std::mem::take(&mut gop)))
+                        .map_err(|_| Error::Unsupported("视频 worker 池提前退出".into()))?;
+                    n_gop += 1;
+                }
+            }
+            if !gop.is_empty() {
+                jtx.send((n_gop, gop))
                     .map_err(|_| Error::Unsupported("视频 worker 池提前退出".into()))?;
                 n_gop += 1;
             }
+            drop(jtx);
         }
-        if !gop.is_empty() {
-            jtx.send((n_gop, gop))
-                .map_err(|_| Error::Unsupported("视频 worker 池提前退出".into()))?;
-            n_gop += 1;
-        }
-        drop(jtx);
 
         // 主线程下场编（队列已经封口，跑完自然退出）。
         let main_res = work(&jrx, &rtx);
