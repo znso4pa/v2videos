@@ -254,9 +254,13 @@ pub fn inv_trans_4x4_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
 
 /// 把块值**当像素**写（I 帧）：夹到 `[0, 255]`。
 pub fn put_pixels_clamped(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usize) {
+    // 按行取切片再 zip：省掉每像素的 `(y+r)*stride+x+c` 与边界检查（8 元素一起做）。
     for r in 0..8usize {
-        for c in 0..8usize {
-            dst[(y + r) * stride + x + c] = block[r * 8 + c].clamp(0, 255) as u8;
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 8];
+        let src = &block[r * 8..r * 8 + 8];
+        for (d, &v) in row.iter_mut().zip(src.iter()) {
+            *d = v.clamp(0, 255) as u8;
         }
     }
 }
@@ -272,9 +276,11 @@ pub fn put_signed_pixels_clamped(
     y: usize,
 ) {
     for r in 0..8usize {
-        for c in 0..8usize {
-            let v = block[r * 8 + c];
-            dst[(y + r) * stride + x + c] = if v < -128 {
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 8];
+        let src = &block[r * 8..r * 8 + 8];
+        for (d, &v) in row.iter_mut().zip(src.iter()) {
+            *d = if v < -128 {
                 0
             } else if v > 127 {
                 255
@@ -288,8 +294,11 @@ pub fn put_signed_pixels_clamped(
 /// 把块值**加到**像素上（P 帧的帧间残差）。
 pub fn add_pixels_clamped(block: &[i16; 64], dst: &mut [u8], stride: usize, x: usize, y: usize) {
     for r in 0..8usize {
-        for c in 0..8usize {
-            dst[(y + r) * stride + x + c] = add_clip(dst[(y + r) * stride + x + c], i32::from(block[r * 8 + c]));
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 8];
+        let src = &block[r * 8..r * 8 + 8];
+        for (d, &v) in row.iter_mut().zip(src.iter()) {
+            *d = add_clip(*d, i32::from(v));
         }
     }
 }
