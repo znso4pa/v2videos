@@ -68,6 +68,12 @@ pub struct EncoderConfig {
     /// 长序列必须开：P 帧只参考前一帧，误差会累积（漂移）；周期 I 帧还能让
     /// 播放器 seek。转换工具按秒数换算后传进来。
     pub keyframe_interval: usize,
+    /// 编码**速度档**：`0` = 质量优先（默认、逐字节不变）；越大越快、画质越让。
+    ///
+    /// 只放宽「帧内试编」的闸门（把 `intra_floor` 放大 → 更少宏块去试帧内），
+    /// **不动运动估计**（实测砍 ME 会让残差变大、下游更重，反而更慢）。
+    /// 见 `encode_p_frame_at` 里的 `intra_floor`。
+    pub speed: u8,
 }
 
 impl Default for EncoderConfig {
@@ -80,6 +86,7 @@ impl Default for EncoderConfig {
             mv_table_index: 1,
             use_skip_mb_code: true,
             keyframe_interval: 0,
+            speed: 0,
         }
     }
 }
@@ -400,7 +407,15 @@ impl Encoder {
         // DC 码。帧间路径比这还便宜时，帧内不可能赢，直接跳过评估。
         let mb0_len = mb_non_intra_vlc[0][1];
         let dc0_len = dc_vlc[0][1];
-        let intra_floor = mb0_len as usize + 1 + 6 * dc0_len as usize;
+        // 速度档：放大 `intra_floor` → 只有帧间明显更贵时才去试帧内（少试 = 快）。
+        // speed 0 → ×1（默认、逐字节不变）、1 → ×2、2 及以上 → **永不试**（usize::MAX）。
+        // 注：实测「×2/×4」在真样本上几乎不改变判决（帧间代价远大于这个 floor），
+        // 只有「永不试」才真的省下帧内那一趟。
+        let intra_floor = match self.cfg.speed {
+            0 => mb0_len as usize + 1 + 6 * dc0_len as usize,
+            1 => (mb0_len as usize + 1 + 6 * dc0_len as usize) * 2,
+            _ => usize::MAX,
+        };
 
         let mut wtr = BitWriter::new();
         wtr.put(1, 2); // pict_type - 1 = 1 → P

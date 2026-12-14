@@ -1388,6 +1388,7 @@ fn convert_to_asf(
     let mut enc = Encoder::new(EncoderConfig {
         qscale: opts.qscale,
         keyframe_interval: opts.keyframe_interval,
+        speed: opts.speed,
         ..Default::default()
     });
     // 音频：直通（只支持 WMA，因为输出要写同样的 WAVEFORMATEX）
@@ -1465,6 +1466,7 @@ fn convert_to_asf(
         let cfg = EncoderConfig {
             qscale: opts.qscale,
             keyframe_interval: opts.keyframe_interval,
+            speed: opts.speed,
             ..Default::default()
         };
         let verify = opts.verify;
