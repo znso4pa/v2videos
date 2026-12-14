@@ -191,8 +191,9 @@ pub struct EncoderConfig {
     pub mpeg_quant: bool,
     /// 编码**速度档**：`0` = 质量优先（默认、逐字节不变）；越大越快、画质越让。
     ///
-    /// 用于「PSNR 相对 ffmpeg 掉不超过预算」的前提下换速度 —— 少试帧内候选
-    /// （帧内试编占编码 ~12%）、缩运动估计（~14%）。见 `mb()` / `motion_estimate()`。
+    /// 用于「PSNR 相对 ffmpeg 掉不超过预算」的前提下换速度。**只动帧内候选**
+    /// （帧内试编占编码 ~12%）：`1` 放宽闸门到 2×、`2` **完全不试帧内**。
+    /// **不动运动估计** —— 砍 ME 会让残差变大、下游 DCT/熵编码更重，实测反而更慢（见 README §10.9）。
     /// **默认 0 = 旧行为**，所以不改变任何现有产物。
     pub speed: u8,
     /// **周期 I 帧间隔**（帧数）。`0` = 只首帧是 I（默认，与「全 I 帧」行为一致）。
@@ -1187,19 +1188,15 @@ impl PState<'_> {
         // 从一个起点出发的菱形会落在离它最近的那个盆地里。三个起点各走一遍
         // （约 3×30 个候选，仍比全搜的 578 少一个数量级）才把「漏掉真最优」压下去。
         let temporal = self.mv_prev.get(mby * self.mb_w + mbx).copied();
-        let speed = self.speed;
         let mut starts = [(0i32, 0i32); 3];
         starts[0] = (0, 0);
         starts[1] = pred;
         let mut n_starts = 2;
-        // speed ≥ 2：丢掉时间预测那个起点（省一次菱形）。**注意只有 0/1/2 三档**：
-        // 更激进地「只留一个起点 / 去掉半像素」实测**反而更慢**（MV 变差→残差变大→
-        // 下游 DCT/熵编码更重），所以不做（见 README 速度档实测）。
-        if speed < 2 {
-            if let Some(t) = temporal {
-                starts[n_starts] = t;
-                n_starts += 1;
-            }
+        // 起点：(0,0) + 中值预测 + 时间预测（上一帧同位置 MV）。**不动它** ——
+        // 砍起点/去半像素实测反而更慢（MV 变差→残差变大→下游 DCT/熵编码更重）。
+        if let Some(t) = temporal {
+            starts[n_starts] = t;
+            n_starts += 1;
         }
 
         // 搜索窗 = 三个起点各自的 ±`ME_RANGE`。
@@ -1405,15 +1402,17 @@ impl PState<'_> {
         let mut snaps = ([0i32; 6], [[0i16; 16]; 6]);
         let mut tried = false;
         // 帧内候选的闸门：`inter_sad` 相对「这块的帧内复杂度」大到一定程度才试。
-        // `speed` 越大倍数越大、试得越少（少掉的那部分 PSNR 换速度，见 `EncoderConfig::speed`）。
+        // `speed` 越大越少试（少掉的那部分 PSNR 换速度，见 `EncoderConfig::speed`）。
+        // speed 0/1 才去算 `intra_luma_ac`（512 次像素运算）；speed 2 直接不试、不算。
         let try_intra = if skip {
             false
         } else {
-            let intra_ac = intra_luma_ac(self.sy, self.pw, mbx, mby);
             match self.speed {
-                0 => inter_sad >= intra_ac,
-                1 => inter_sad >= intra_ac.saturating_mul(2),
-                _ => inter_sad >= intra_ac.saturating_mul(4),
+                0 => inter_sad >= intra_luma_ac(self.sy, self.pw, mbx, mby),
+                1 => {
+                    inter_sad >= intra_luma_ac(self.sy, self.pw, mbx, mby).saturating_mul(2)
+                }
+                _ => false,
             }
         };
         if try_intra {
