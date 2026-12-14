@@ -658,6 +658,11 @@ pub struct ConvertOptions {
     /// 画质。本仓的 A/B 实测：噪声语料上同体积差 ffmpeg 1.2 dB，trellis 是第一个该试的旋钮。
     /// 只对 `.mp4` 有效。
     pub trellis: bool,
+    /// 编码**速度档**（`0` = 质量优先/默认；`1..=3` 越大越快、画质越让）。
+    ///
+    /// 用于「PSNR 相对 ffmpeg 掉不超过预算」的前提下换速度：少试帧内候选、缩运动估计
+    /// （见 `v2v_mp4v::EncoderConfig::speed`）。默认 0 = 旧行为。
+    pub speed: u8,
 }
 
 /// `.mp4` 的音频轨编码方式。
@@ -694,6 +699,7 @@ impl Default for ConvertOptions {
             threads: 1,
             video_bitrate: None,
             trellis: false,
+            speed: 0,
         }
     }
 }
@@ -2339,6 +2345,7 @@ fn convert_to_mp4(
         bitrate: opts.video_bitrate,
         keyframe_interval: opts.keyframe_interval,
         trellis: opts.trellis,
+        speed: opts.speed,
         ..Default::default()
     };
     // `esds` 要的 DSI（VOS + 视觉对象 + VOL + 用户数据）与编码器**状态**无关，

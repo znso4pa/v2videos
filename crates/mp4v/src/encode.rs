@@ -108,14 +108,15 @@ const F_CODE: u8 = 1;
 const MV_DIFF_MAX: i32 = 31;
 
 /// `sign_extend(val, 6)` 的值域：绝对 MV 必须落在这里面。
-/// 帧内试编的**预判倍数**：帧间最优 SAD × 它 仍小于「帧内块的 AC 能量」时，
-/// 跳过帧内试编（那一趟要 6 次正向 DCT + 量化 + **两遍**熵编码的位数统计，
-/// 仍是每宏块最贵的一段 —— 实测这条预判挡掉了 66% 的宏块）。
+/// 帧内试编的**闸门**：帧间最优 SAD 相对「帧内块的 AC 能量」大到一定程度才试帧内
+/// （那一趟要 6 次正向 DCT + 量化 + **两遍**熵编码的位数统计，仍是每宏块最贵的一段）。
 ///
 /// 道理：帧内编的是**原始块**（MPEG-4 帧内没有方向预测），代价与「块减去自身均值之后的
-/// 能量」强相关；帧间的代价与残差 SAD 强相关 —— 两者都是同一量纲的绝对差之和，
-/// 所以直接比。**倍数越大越保守（跳得越少）**，取值见 TODO.md 的 A/B。
-const INTRA_SKIP_RATIO: u64 = 1;
+/// 能量」强相关；帧间的代价与残差 SAD 强相关 —— 两者都是同一量纲的绝对差之和，所以直接比。
+///
+/// 闸门的**倍数**由 `EncoderConfig::speed` 决定（speed 越大、倍数越大、试得越少、越快）：
+/// speed 0 → 1×（默认，旧行为）、1 → 2×、2 及以上 → 4×。见 `mb()` 里的 `try_intra`。
+
 
 const MV_MIN: i32 = -32;
 const MV_MAX: i32 = 31;
@@ -188,6 +189,12 @@ pub struct EncoderConfig {
     /// PSNR 持平而 SSIM / XPSNR / VMAF 都更高（默认矩阵就是对比敏感度曲线：
     /// 高频粗量化，人眼看不出来）。关掉退回 H.263 的平坦步长。
     pub mpeg_quant: bool,
+    /// 编码**速度档**：`0` = 质量优先（默认、逐字节不变）；越大越快、画质越让。
+    ///
+    /// 用于「PSNR 相对 ffmpeg 掉不超过预算」的前提下换速度 —— 少试帧内候选
+    /// （帧内试编占编码 ~12%）、缩运动估计（~14%）。见 `mb()` / `motion_estimate()`。
+    /// **默认 0 = 旧行为**，所以不改变任何现有产物。
+    pub speed: u8,
     /// **周期 I 帧间隔**（帧数）。`0` = 只首帧是 I（默认，与「全 I 帧」行为一致）。
     ///
     /// 开着的意义：P 帧只参考前一帧，误差会累积（漂移）；周期 I 帧还能让播放器 seek。
@@ -211,6 +218,7 @@ impl Default for EncoderConfig {
             bitrate: None,
             ac_pred: true,
             mpeg_quant: true,
+            speed: 0,
             trellis: false,
             keyframe_interval: 0,
             low_delay: true,
@@ -628,6 +636,7 @@ impl Encoder {
             c_dc_scale,
             use_ac_pred: self.cfg.ac_pred,
             trellis: self.cfg.trellis,
+            speed: self.cfg.speed,
             dc: DcGrid::new(mb_w, mb_h, y_dc_scale, c_dc_scale),
             ac: AcGrid::new(mb_w, mb_h),
             mv: vec![(0, 0); mb_w * mb_h],
@@ -1078,6 +1087,8 @@ struct PState<'a> {
     use_ac_pred: bool,
     /// 帧间块的系数级 RD 开关（见 `EncoderConfig::trellis`）。
     trellis: bool,
+    /// 编码速度档（见 `EncoderConfig::speed`）。
+    speed: u8,
     dc: DcGrid,
     ac: AcGrid,
     /// 每宏块一个 MV（只做 16×16 模式，亮度那 2×2 个格子填的是同一个值）。
@@ -1176,13 +1187,19 @@ impl PState<'_> {
         // 从一个起点出发的菱形会落在离它最近的那个盆地里。三个起点各走一遍
         // （约 3×30 个候选，仍比全搜的 578 少一个数量级）才把「漏掉真最优」压下去。
         let temporal = self.mv_prev.get(mby * self.mb_w + mbx).copied();
+        let speed = self.speed;
         let mut starts = [(0i32, 0i32); 3];
         starts[0] = (0, 0);
         starts[1] = pred;
         let mut n_starts = 2;
-        if let Some(t) = temporal {
-            starts[n_starts] = t;
-            n_starts += 1;
+        // speed ≥ 2：丢掉时间预测那个起点（省一次菱形）。**注意只有 0/1/2 三档**：
+        // 更激进地「只留一个起点 / 去掉半像素」实测**反而更慢**（MV 变差→残差变大→
+        // 下游 DCT/熵编码更重），所以不做（见 README 速度档实测）。
+        if speed < 2 {
+            if let Some(t) = temporal {
+                starts[n_starts] = t;
+                n_starts += 1;
+            }
         }
 
         // 搜索窗 = 三个起点各自的 ±`ME_RANGE`。
@@ -1249,7 +1266,8 @@ impl PState<'_> {
             }
         }
 
-        // 半像素细化：最优整像素周围 ±1 个半像素。
+        // 半像素细化：最优整像素周围 ±1 个半像素。**总是做** —— 去掉它残差会明显变大，
+        // 下游 DCT/熵编码反而更重、总体更慢（实测 speed3 去掉半像素后 720p 反而 0.98×）。
         let base = best;
         for dy in -1..=1i32 {
             for dx in -1..=1i32 {
@@ -1261,7 +1279,7 @@ impl PState<'_> {
                 }
             }
         }
-        // 最优 SAD 一并带出去 —— 帧内试编的预判要用（见 `INTRA_SKIP_RATIO`）。
+        // 最优 SAD 一并带出去 —— 帧内试编的预判要用（见 `mb()` 里的 `try_intra`）。
         (clamp_mv(best, pred), best_sad)
     }
 
@@ -1386,7 +1404,19 @@ impl PState<'_> {
         // 就早退 —— 赢不了就没有必要把 6 个块全算完。
         let mut snaps = ([0i32; 6], [[0i16; 16]; 6]);
         let mut tried = false;
-        if !skip && !(inter_sad * INTRA_SKIP_RATIO < intra_luma_ac(self.sy, self.pw, mbx, mby)) {
+        // 帧内候选的闸门：`inter_sad` 相对「这块的帧内复杂度」大到一定程度才试。
+        // `speed` 越大倍数越大、试得越少（少掉的那部分 PSNR 换速度，见 `EncoderConfig::speed`）。
+        let try_intra = if skip {
+            false
+        } else {
+            let intra_ac = intra_luma_ac(self.sy, self.pw, mbx, mby);
+            match self.speed {
+                0 => inter_sad >= intra_ac,
+                1 => inter_sad >= intra_ac.saturating_mul(2),
+                _ => inter_sad >= intra_ac.saturating_mul(4),
+            }
+        };
+        if try_intra {
             let dc_snap = self.dc.snap(mbx, mby);
             let ac_snap = self.ac.snap(mbx, mby);
             let ok = plan_intra(

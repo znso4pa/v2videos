@@ -70,6 +70,10 @@ v2v —— 批量转码（纯 Rust：解封装 → 解码 → 编码 → 封装�
       --fast            等价于 `--threads <本机并行度>`——要「快」不必自己数核。
                         `.wmv` 产物仍与 1 线程逐字节相同（确定）；`.mp4` 是 opt-in 的
                         「不保证逐字节可复现」（同 `--threads`）。显式 `--threads` 优先。
+                        `--fast` 还会带一档编码速度档（`--speed`），见下。
+      --speed N         `.mp4` 编码速度档（默认 0 = 质量优先）：1/2 越大越快、画质越让（2 = `--fast` 的默认档）
+                        （少试帧内候选、缩运动估计）。在「PSNR 相对 ffmpeg 仍在 2% 以内」
+                        的前提下换速度，体积会变大。`--fast` 默认 `--speed 2`。
       --trellis         .mp4 的帧间系数级 RD（默认关）。慢，但平坦频谱内容（噪声 /
                         高频细节）上画质更好 —— 它是「省一位 vs 多一份失真」的 DP 选择
       --video-bitrate N .mp4 的**视频**目标码率（bit/s；也可写 500k / 1.5M）。
@@ -493,6 +497,7 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
     // `--fast` 只是「把线程数设成本机并行度」的糖；显式 `--threads` 优先于它。
     let mut fast = false;
     let mut threads_set = false;
+    let mut speed_set = false;
 
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -533,6 +538,18 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
                 threads_set = true;
             }
             "--fast" => fast = true,
+            "--speed" => {
+                let v: u8 = it
+                    .next()
+                    .ok_or("--speed 后面要跟数字")?
+                    .parse()
+                    .map_err(|_| "--speed 要 0..=2 的整数".to_string())?;
+                if v > 3 {
+                    return Err("--speed 要 0..=2".into());
+                }
+                opts.speed = v;
+                speed_set = true;
+            }
             "--video-bitrate" => {
                 let v = it.next().ok_or("--video-bitrate 后面要跟数字")?;
                 let n = parse_bitrate(v)?;
@@ -584,6 +601,12 @@ fn run_convert(it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
             .map(|n| n.get())
             .unwrap_or(1)
             .max(1);
+    }
+    // `--fast` 同时带速度档（少试帧内候选、缩运动估计）。档位选在「PSNR 相对 ffmpeg
+    // 仍在 2% 以内」的最快一档（见 README 的速度档实测）；显式 `--speed` 优先。
+    const FAST_SPEED: u8 = 2;
+    if fast && !speed_set {
+        opts.speed = FAST_SPEED;
     }
 
     if inputs.is_empty() {
