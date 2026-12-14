@@ -41,6 +41,18 @@ fn mspel_filter(src: &[u8], off: isize, stride: isize, mode: u32, r: i32) -> i32
     }
 }
 
+/// 拷贝 K 字节（`K` 编译期常量）：用 `zip` 逐字节写 —— 避免 `copy_from_slice` 在
+/// 8/16/17/19 这种小尺寸上变成一次真正的 `memmove` 调用（仓里别处实测过：小尺寸
+/// `copy_from_slice` 会落到 `memmove`，在解码/编码里占好几个百分点）。
+#[inline(always)]
+fn copy_row_k<const K: usize>(dst: &mut [u8], d: usize, src: &[u8], s: usize) {
+    let d = &mut dst[d..d + K];
+    let s = &src[s..s + K];
+    for (a, b) in d.iter_mut().zip(s.iter()) {
+        *a = *b;
+    }
+}
+
 /// `OPNAME vc1_mspel_mc`：`W × W` 块的四分之一像素插值（`hmode` / `vmode` ∈ 0..4）。
 ///
 /// `W` 走**常量泛型**而不是运行时参数：中间结果缓冲正好 `(W+3)*W` 个 i16，
@@ -193,7 +205,9 @@ fn hpel_mc(
             for j in 0..w {
                 let s = base + j * BUF_STRIDE;
                 let d = (dy + j) * dstride + dx;
-                dst[d..d + w].copy_from_slice(&src[s..s + w]);
+                for (a, b) in dst[d..d + w].iter_mut().zip(src[s..s + w].iter()) {
+                    *a = *b;
+                }
             }
         }
         (true, false) => {
@@ -347,13 +361,36 @@ impl Ctx<'_, '_> {
             (self.mb_width * 8, self.mb_height * 8)
         };
         let (x0, y0) = (src_x - pad as i32, src_y - pad as i32);
-        // **快路**：整块都在画面内（绝大多数宏块都在）—— 逐行 `copy_from_slice`，
-        // 省掉每像素两次 `clamp` 与一次边界检查。这是解码里调用次数最多的函数之一。
+        // **快路**：整块都在画面内（绝大多数宏块都在）—— 逐行拷，省掉每像素两次 `clamp`
+        // 与一次边界检查。这是解码里调用次数最多的函数之一。
+        // ⚠️ `k` 是运行时值（17/19 亮度 16×16、9/11 亮度 8×8/色度 8×8）—— 直接
+        // `copy_from_slice` 是 `memmove` 调用；所以按常量 k 分支到 `copy_row_k`。
         if x0 >= 0 && y0 >= 0 && x0 + k as i32 <= w as i32 && y0 + k as i32 <= h as i32 {
             let (x0, y0) = (x0 as usize, y0 as usize);
+            macro_rules! rows {
+                ($n:literal) => {{
+                    for j in 0..$n {
+                        copy_row_k::<$n>(
+                            buf,
+                            j * BUF_STRIDE,
+                            data,
+                            (y0 + j) * stride + x0,
+                        );
+                    }
+                    return;
+                }};
+            }
+            match k {
+                17 => rows!(17),
+                19 => rows!(19),
+                9 => rows!(9),
+                11 => rows!(11),
+                _ => {}
+            }
             for j in 0..k {
-                let s = (y0 + j) * stride + x0;
-                buf[j * BUF_STRIDE..j * BUF_STRIDE + k].copy_from_slice(&data[s..s + k]);
+                for i in 0..k {
+                    buf[j * BUF_STRIDE + i] = data[(y0 + j) * stride + x0 + i];
+                }
             }
             return;
         }
@@ -431,7 +468,7 @@ impl Ctx<'_, '_> {
                     dst[d + i] = ((dst[d + i] as u32 + src[s + i] as u32 + 1) >> 1) as u8;
                 }
             } else {
-                dst[d..d + 16].copy_from_slice(&src[s..s + 16]);
+                copy_row_k::<16>(dst, d, src, s);
             }
         }
         true
@@ -500,7 +537,7 @@ impl Ctx<'_, '_> {
                             dst[o + i] = ((dst[o + i] as u32 + src[o + i] as u32 + 1) >> 1) as u8;
                         }
                     } else {
-                        dst[o..o + 16].copy_from_slice(&src[o..o + 16]);
+                        copy_row_k::<16>(dst, o, src, o);
                     }
                 }
             }
@@ -518,7 +555,7 @@ impl Ctx<'_, '_> {
                             dst[o + i] = ((dst[o + i] as u32 + src[o + i] as u32 + 1) >> 1) as u8;
                         }
                     } else {
-                        dst[o..o + 8].copy_from_slice(&src[o..o + 8]);
+                        copy_row_k::<8>(dst, o, src, o);
                     }
                 }
             }
@@ -656,7 +693,7 @@ impl Ctx<'_, '_> {
             let (src, dst) = (&self.ref_planes.y, &mut self.planes.y);
             for j in 0..8 {
                 let o = (by + j) * ys + bx;
-                dst[o..o + 8].copy_from_slice(&src[o..o + 8]);
+                copy_row_k::<8>(dst, o, src, o);
             }
             return;
         }
