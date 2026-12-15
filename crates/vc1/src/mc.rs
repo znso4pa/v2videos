@@ -93,21 +93,17 @@ fn mspel_mc<const W: usize>(
             // 竖直那一趟：4 个抽头是「上下 4 行、同一列」。把**行偏移**提到内层循环
             // 外面，`vmode` 的系数选择也跟着提出来 —— 原来每像素都要重新 match 一次
             // （走的是 `mspel_filter16`，那个 `match mode` 在函数里）。
+            #[cfg(target_arch = "aarch64")]
+            {
+                let row0 = (b - sstride as isize - 1) as usize;
+                crate::neon::vertical_pass_rows(
+                    src, row0, w + 3, w, vmode, shift, r, tmp, sstride,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for j in 0..w {
                 // `src -= 1`：竖直那一趟整体左移一列（与上游一致）。
                 let row0 = (b + (j as isize - 1) * sstride as isize - 1) as usize;
-                #[cfg(target_arch = "aarch64")]
-                crate::neon::vertical_pass_stride(
-                    src,
-                    row0,
-                    w + 3,
-                    vmode,
-                    shift,
-                    r,
-                    &mut tmp[j * (w + 3)..],
-                    sstride,
-                );
-                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..(w + 3) {
                     let o = row0 + i;
                     let (a, bb, c, d) = (
@@ -125,12 +121,23 @@ fn mspel_mc<const W: usize>(
                 }
             }
             let r2 = 64 - rnd;
+            #[cfg(target_arch = "aarch64")]
+            crate::neon::horizontal_pass_rows(
+                tmp,
+                1,
+                w + 3,
+                w,
+                w,
+                hmode,
+                r2,
+                dst,
+                dy * dstride + dx,
+                dstride,
+            );
+            #[cfg(not(target_arch = "aarch64"))]
             for j in 0..w {
                 let t = j * (w + 3) + 1;
                 let drow = (dy + j) * dstride + dx;
-                #[cfg(target_arch = "aarch64")]
-                crate::neon::horizontal_pass(tmp, t, w, hmode, r2, dst, drow);
-                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..w {
                     // ⚠️ 水平这一趟的系数**按 `hmode` 选**（1/4 位移那组系数只在
                     // `hmode == 1` 时才对）—— 写死成一组，平坦区就会整体偏亮/偏暗。
@@ -151,14 +158,22 @@ fn mspel_mc<const W: usize>(
             }
         } else {
             let r = 1 - rnd;
+            #[cfg(target_arch = "aarch64")]
+            crate::neon::single_vertical_rows(
+                src,
+                b as usize,
+                w,
+                w,
+                vmode,
+                r,
+                dst,
+                dy * dstride + dx,
+                dstride,
+                sstride,
+            );
+            #[cfg(not(target_arch = "aarch64"))]
             for j in 0..w {
                 let drow = (dy + j) * dstride + dx;
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let row0 = (b + (j * sstride) as isize) as usize;
-                    crate::neon::single_vertical_stride(src, row0, w, vmode, r, dst, drow, sstride);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..w {
                     let off = b + (j * sstride + i) as isize;
                     let v = mspel_filter(src, off, sstride as isize, vmode, r);
@@ -168,16 +183,24 @@ fn mspel_mc<const W: usize>(
         }
     } else {
         // 只有水平（含 hmode == 0 的整像素拷贝）。
+        #[cfg(target_arch = "aarch64")]
+        if hmode != 0 {
+            crate::neon::single_horizontal_rows(
+                src,
+                b as usize,
+                w,
+                w,
+                hmode,
+                rnd,
+                dst,
+                dy * dstride + dx,
+                dstride,
+                sstride,
+            );
+            return;
+        }
         for j in 0..w {
             let drow = (dy + j) * dstride + dx;
-            #[cfg(target_arch = "aarch64")]
-            {
-                if hmode != 0 {
-                    let row = (b + (j * sstride) as isize) as usize;
-                    crate::neon::single_horizontal(src, row, w, hmode, rnd, dst, drow);
-                    continue;
-                }
-            }
             for i in 0..w {
                 let off = b + (j * sstride + i) as isize;
                 let v = mspel_filter(src, off, 1, hmode, rnd);

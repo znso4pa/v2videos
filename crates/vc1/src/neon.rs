@@ -99,13 +99,26 @@ pub fn vertical_pass_stride(
     tmp: &mut [i16],
     sstride: usize,
 ) {
+    vertical_pass_rows(src, row0, n, 1, vmode, shift, r, tmp, sstride);
+}
+
+/// 整块竖直趟：`rows` 行一次做完，系数/取整向量只建一次。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_pass_rows(
+    src: &[u8],
+    row0: usize,
+    n: usize,
+    rows: usize,
+    vmode: u32,
+    shift: i32,
+    r: i32,
+    tmp: &mut [i16],
+    sstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(vmode);
     unsafe {
         use std::arch::aarch64::*;
-        let p0 = src.as_ptr().add(row0);
-        let p1 = p0.add(sstride);
-        let p2 = p0.add(2 * sstride);
-        let p3 = p0.add(3 * sstride);
         let cv = (
             vdupq_n_s16(c0 as i16),
             vdupq_n_s16(c1 as i16),
@@ -114,31 +127,39 @@ pub fn vertical_pass_stride(
         );
         let r8 = vdupq_n_s16(r as i16);
         let sh = vdupq_n_s16(-shift as i16);
-        if n >= 8 {
-            // 最后一个向量与前面重叠（写到 `n-8..n`）：末尾 3 个像素不必再走标量尾。
-            // 四抽头之和（±18105 + r）在 i16 内，与标量 i32 逐位相同。
-            let last = n - 8;
-            let mut i = 0usize;
-            loop {
-                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
-                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
-                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
-                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p3.add(i))));
-                let acc = mac4_i16(a, b, c, d, cv);
-                let out = vshlq_s16(vaddq_s16(acc, r8), sh);
-                vst1q_s16(tmp.as_mut_ptr().add(i), out);
-                if i >= last {
-                    break;
+        for j in 0..rows {
+            let rj = row0 + j * sstride;
+            let p0 = src.as_ptr().add(rj);
+            let p1 = p0.add(sstride);
+            let p2 = p0.add(2 * sstride);
+            let p3 = p0.add(3 * sstride);
+            let out_ptr = tmp.as_mut_ptr().add(j * n);
+            if n >= 8 {
+                // 最后一个向量与前面重叠（写到 `n-8..n`）：末尾 3 个像素不必再走标量尾。
+                // 四抽头之和（±18105 + r）在 i16 内，与标量 i32 逐位相同。
+                let last = n - 8;
+                let mut i = 0usize;
+                loop {
+                    let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
+                    let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
+                    let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
+                    let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p3.add(i))));
+                    let acc = mac4_i16(a, b, c, d, cv);
+                    let out = vshlq_s16(vaddq_s16(acc, r8), sh);
+                    vst1q_s16(out_ptr.add(i), out);
+                    if i >= last {
+                        break;
+                    }
+                    i = (i + 8).min(last);
                 }
-                i = (i + 8).min(last);
-            }
-        } else {
-            for i in 0..n {
-                let s = |k: isize| {
-                    i32::from(src[(row0 as isize + i as isize + k * sstride as isize) as usize])
-                };
-                let v = c0 * s(0) + c1 * s(1) + c2 * s(2) + c3 * s(3);
-                tmp[i] = ((v + r) >> shift) as i16;
+            } else {
+                for i in 0..n {
+                    let s = |k: isize| {
+                        i32::from(src[(rj as isize + i as isize + k * sstride as isize) as usize])
+                    };
+                    let v = c0 * s(0) + c1 * s(1) + c2 * s(2) + c3 * s(3);
+                    tmp[j * n + i] = ((v + r) >> shift) as i16;
+                }
             }
         }
     }
@@ -158,6 +179,24 @@ pub fn horizontal_pass(
     dst: &mut [u8],
     drow: usize,
 ) {
+    horizontal_pass_rows(tmp, t, 0, w, 1, hmode, r2, dst, drow, 0);
+}
+
+/// 整块水平趟：`rows` 行一次做完，系数/取整/夹取向量只建一次。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_pass_rows(
+    tmp: &[i16],
+    t0: usize,
+    tstep: usize,
+    w: usize,
+    rows: usize,
+    hmode: u32,
+    r2: i32,
+    dst: &mut [u8],
+    drow0: usize,
+    dstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(hmode);
     unsafe {
         use std::arch::aarch64::*;
@@ -170,61 +209,65 @@ pub fn horizontal_pass(
         let r4 = vdupq_n_s32(r2);
         let zero = vdupq_n_s32(0);
         let v255 = vdupq_n_s32(255);
-        let mut i = 0usize;
-        while i + 8 <= w {
-            // ⚠️ 抽头从 `t-1` 起（标量是 `tmp[o-1..o+2]`）—— 第一版从 `t` 起
-            // 差了一列，A/B 测试当场抓住（0 vs 255）。
-            // t ≥ 1，`t + i + k` 恒非负 —— 用下标而不是 offset（顺带免 unsafe）。
-            let ld = |k: isize| vld1q_s16(tmp.as_ptr().add((t as isize + i as isize + k) as usize));
-            let (va, vb, vc, vd) = (ld(-1), ld(0), ld(1), ld(2));
-            // 低 4 / 高 4 各用 i16×i16→i32 的乘加，免掉 i16→i32 宽化与运行时 vdup。
-            let lo = vmlal_s16(
-                vmlal_s16(
+        for j in 0..rows {
+            let t = t0 + j * tstep;
+            let drow = drow0 + j * dstride;
+            let mut i = 0usize;
+            while i + 8 <= w {
+                // ⚠️ 抽头从 `t-1` 起（标量是 `tmp[o-1..o+2]`）—— 第一版从 `t` 起
+                // 差了一列，A/B 测试当场抓住（0 vs 255）。
+                // t ≥ 1，`t + i + k` 恒非负 —— 用下标而不是 offset（顺带免 unsafe）。
+                let ld = |k: isize| vld1q_s16(tmp.as_ptr().add((t as isize + i as isize + k) as usize));
+                let (va, vb, vc, vd) = (ld(-1), ld(0), ld(1), ld(2));
+                // 低 4 / 高 4 各用 i16×i16→i32 的乘加，免掉 i16→i32 宽化与运行时 vdup。
+                let lo = vmlal_s16(
                     vmlal_s16(
-                        vmull_s16(vget_low_s16(va), cv.0),
-                        vget_low_s16(vb),
-                        cv.1,
+                        vmlal_s16(
+                            vmull_s16(vget_low_s16(va), cv.0),
+                            vget_low_s16(vb),
+                            cv.1,
+                        ),
+                        vget_low_s16(vc),
+                        cv.2,
                     ),
-                    vget_low_s16(vc),
-                    cv.2,
-                ),
-                vget_low_s16(vd),
-                cv.3,
-            );
-            let hi = vmlal_s16(
-                vmlal_s16(
+                    vget_low_s16(vd),
+                    cv.3,
+                );
+                let hi = vmlal_s16(
                     vmlal_s16(
-                        vmull_s16(vget_high_s16(va), cv.0),
-                        vget_high_s16(vb),
-                        cv.1,
+                        vmlal_s16(
+                            vmull_s16(vget_high_s16(va), cv.0),
+                            vget_high_s16(vb),
+                            cv.1,
+                        ),
+                        vget_high_s16(vc),
+                        cv.2,
                     ),
-                    vget_high_s16(vc),
-                    cv.2,
-                ),
-                vget_high_s16(vd),
-                cv.3,
-            );
-            let l = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lo, r4), 7), zero), v255);
-            let h = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(hi, r4), 7), zero), v255);
-            let u = vqmovun_s16(vcombine_s16(vqmovn_s32(l), vqmovn_s32(h)));
-            vst1_u8(dst.as_mut_ptr().add(drow + i), u);
-            i += 8;
-        }
-        while i < w {
-            let o = t + i;
-            let (a, b, c, d) = (
-                i32::from(tmp[o - 1]),
-                i32::from(tmp[o]),
-                i32::from(tmp[o + 1]),
-                i32::from(tmp[o + 2]),
-            );
-            let h = match hmode {
-                1 => -4 * a + 53 * b + 18 * c - 3 * d,
-                2 => -1 * a + 9 * b + 9 * c - 1 * d,
-                _ => -3 * a + 18 * b + 53 * c - 4 * d,
-            };
-            dst[drow + i] = ((h + r2) >> 7).clamp(0, 255) as u8;
-            i += 1;
+                    vget_high_s16(vd),
+                    cv.3,
+                );
+                let l = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lo, r4), 7), zero), v255);
+                let h = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(hi, r4), 7), zero), v255);
+                let u = vqmovun_s16(vcombine_s16(vqmovn_s32(l), vqmovn_s32(h)));
+                vst1_u8(dst.as_mut_ptr().add(drow + i), u);
+                i += 8;
+            }
+            while i < w {
+                let o = t + i;
+                let (a, b, c, d) = (
+                    i32::from(tmp[o - 1]),
+                    i32::from(tmp[o]),
+                    i32::from(tmp[o + 1]),
+                    i32::from(tmp[o + 2]),
+                );
+                let h = match hmode {
+                    1 => -4 * a + 53 * b + 18 * c - 3 * d,
+                    2 => -1 * a + 9 * b + 9 * c - 1 * d,
+                    _ => -3 * a + 18 * b + 53 * c - 4 * d,
+                };
+                dst[drow + i] = ((h + r2) >> 7).clamp(0, 255) as u8;
+                i += 1;
+            }
         }
     }
 }
@@ -257,14 +300,28 @@ pub fn single_vertical_stride(
     drow: usize,
     sstride: usize,
 ) {
+    single_vertical_rows(src, row0, w, 1, vmode, r, dst, drow, 0, sstride);
+}
+
+/// 整块单向竖直：`rows` 行一次做完。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn single_vertical_rows(
+    src: &[u8],
+    row0: usize,
+    w: usize,
+    rows: usize,
+    vmode: u32,
+    r: i32,
+    dst: &mut [u8],
+    drow0: usize,
+    dstride: usize,
+    sstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(vmode);
     let (bias, shift) = bias_shift(vmode, r);
     unsafe {
         use std::arch::aarch64::*;
-        let p0 = src.as_ptr().add(row0);
-        let pm = p0.sub(sstride);
-        let p1 = p0.add(sstride);
-        let p2 = p0.add(2 * sstride);
         let cv = (
             vdupq_n_s16(c0 as i16),
             vdupq_n_s16(c1 as i16),
@@ -273,24 +330,32 @@ pub fn single_vertical_stride(
         );
         let bias8 = vdupq_n_s16(bias as i16);
         let sh = vdupq_n_s16(-shift as i16);
-        let mut i = 0usize;
-        while i + 8 <= w {
-            // ⚠️ 系数 c0 打在 **s(-1)** 上：行基址要上移一行。
-            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(pm.add(i))));
-            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
-            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
-            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
-            let acc = mac4_i16(a, b, c, d, cv);
-            let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
-            // 饱和窄化到 u8 恰好等于 clamp(0,255)。
-            vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
-            i += 8;
-        }
-        while i < w {
-            let off = (row0 + i) as isize;
-            let s = |k: isize| i32::from(src[(off + k * sstride as isize) as usize]);
-            dst[drow + i] = mspel_scalar(s, vmode, r).clamp(0, 255) as u8;
-            i += 1;
+        for j in 0..rows {
+            let rj = row0 + j * sstride;
+            let drow = drow0 + j * dstride;
+            let p0 = src.as_ptr().add(rj);
+            let pm = p0.sub(sstride);
+            let p1 = p0.add(sstride);
+            let p2 = p0.add(2 * sstride);
+            let mut i = 0usize;
+            while i + 8 <= w {
+                // ⚠️ 系数 c0 打在 **s(-1)** 上：行基址要上移一行。
+                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(pm.add(i))));
+                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
+                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
+                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
+                let acc = mac4_i16(a, b, c, d, cv);
+                let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
+                // 饱和窄化到 u8 恰好等于 clamp(0,255)。
+                vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
+                i += 8;
+            }
+            while i < w {
+                let off = (rj + i) as isize;
+                let s = |k: isize| i32::from(src[(off + k * sstride as isize) as usize]);
+                dst[drow + i] = mspel_scalar(s, vmode, r).clamp(0, 255) as u8;
+                i += 1;
+            }
         }
     }
 }
@@ -307,6 +372,25 @@ pub fn single_horizontal(
     dst: &mut [u8],
     drow: usize,
 ) {
+    single_horizontal_rows(src, row, w, 1, hmode, rnd, dst, drow, 0, 0);
+}
+
+/// 整块单向水平：`rows` 行一次做完。
+/// `row0` 与 `drow0` 是首行的基址，`sstride` / `dstride` 是行距。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn single_horizontal_rows(
+    src: &[u8],
+    row0: usize,
+    w: usize,
+    rows: usize,
+    hmode: u32,
+    rnd: i32,
+    dst: &mut [u8],
+    drow0: usize,
+    dstride: usize,
+    sstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(hmode);
     let (bias, shift) = bias_shift(hmode, rnd);
     unsafe {
@@ -319,23 +403,27 @@ pub fn single_horizontal(
         );
         let bias8 = vdupq_n_s16(bias as i16);
         let sh = vdupq_n_s16(-shift as i16);
-        let mut i = 0usize;
-        while i + 8 <= w {
-            let base = row + i;
-            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base - 1))));
-            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base))));
-            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 1))));
-            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 2))));
-            let acc = mac4_i16(a, b, c, d, cv);
-            let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
-            vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
-            i += 8;
-        }
-        while i < w {
-            let off = (row + i) as isize;
-            let s = |k: isize| i32::from(src[(off + k) as usize]);
-            dst[drow + i] = mspel_scalar(s, hmode, rnd).clamp(0, 255) as u8;
-            i += 1;
+        for j in 0..rows {
+            let row = row0 + j * sstride;
+            let drow = drow0 + j * dstride;
+            let mut i = 0usize;
+            while i + 8 <= w {
+                let base = row + i;
+                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base - 1))));
+                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base))));
+                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 1))));
+                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 2))));
+                let acc = mac4_i16(a, b, c, d, cv);
+                let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
+                vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
+                i += 8;
+            }
+            while i < w {
+                let off = (row + i) as isize;
+                let s = |k: isize| i32::from(src[(off + k) as usize]);
+                dst[drow + i] = mspel_scalar(s, hmode, rnd).clamp(0, 255) as u8;
+                i += 1;
+            }
         }
     }
 }
