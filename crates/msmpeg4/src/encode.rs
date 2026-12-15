@@ -1097,6 +1097,12 @@ fn pad_planes_into(
         if out.len() != need {
             out.resize(need, 0);
         }
+        // 尺寸本来就是 16 的倍数时（常见：1280×720 / 1920×1080）不需要补边，
+        // 整平面一次拷贝；逐行 memcpy 会为每一行付一次调用开销。
+        if dw == sw && dh == sh {
+            out.copy_from_slice(src);
+            return;
+        }
         for r in 0..dh {
             let sr = r.min(sh - 1);
             let row = &mut out[r * dw..(r + 1) * dw];
