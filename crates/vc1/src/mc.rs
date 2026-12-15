@@ -70,6 +70,7 @@ fn mspel_mc<const W: usize>(
     dy: usize,
     src: &[u8],
     base: usize,
+    sstride: usize,
     hmode: u32,
     vmode: u32,
     rnd: i32,
@@ -94,17 +95,26 @@ fn mspel_mc<const W: usize>(
             // （走的是 `mspel_filter16`，那个 `match mode` 在函数里）。
             for j in 0..w {
                 // `src -= 1`：竖直那一趟整体左移一列（与上游一致）。
-                let row0 = (b + (j as isize - 1) * BUF_STRIDE as isize - 1) as usize;
+                let row0 = (b + (j as isize - 1) * sstride as isize - 1) as usize;
                 #[cfg(target_arch = "aarch64")]
-                crate::neon::vertical_pass(src, row0, w + 3, vmode, shift, r, &mut tmp[j * (w + 3)..]);
+                crate::neon::vertical_pass_stride(
+                    src,
+                    row0,
+                    w + 3,
+                    vmode,
+                    shift,
+                    r,
+                    &mut tmp[j * (w + 3)..],
+                    sstride,
+                );
                 #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..(w + 3) {
                     let o = row0 + i;
                     let (a, bb, c, d) = (
                         src[o] as i32,
-                        src[o + BUF_STRIDE] as i32,
-                        src[o + 2 * BUF_STRIDE] as i32,
-                        src[o + 3 * BUF_STRIDE] as i32,
+                        src[o + sstride] as i32,
+                        src[o + 2 * sstride] as i32,
+                        src[o + 3 * sstride] as i32,
                     );
                     let v = match vmode {
                         1 => -4 * a + 53 * bb + 18 * c - 3 * d,
@@ -145,13 +155,13 @@ fn mspel_mc<const W: usize>(
                 let drow = (dy + j) * dstride + dx;
                 #[cfg(target_arch = "aarch64")]
                 {
-                    let row0 = (b + (j * BUF_STRIDE) as isize) as usize;
-                    crate::neon::single_vertical(src, row0, w, vmode, r, dst, drow);
+                    let row0 = (b + (j * sstride) as isize) as usize;
+                    crate::neon::single_vertical_stride(src, row0, w, vmode, r, dst, drow, sstride);
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..w {
-                    let off = b + (j * BUF_STRIDE + i) as isize;
-                    let v = mspel_filter(src, off, BUF_STRIDE as isize, vmode, r);
+                    let off = b + (j * sstride + i) as isize;
+                    let v = mspel_filter(src, off, sstride as isize, vmode, r);
                     dst[drow + i] = v.clamp(0, 255) as u8;
                 }
             }
@@ -163,13 +173,13 @@ fn mspel_mc<const W: usize>(
             #[cfg(target_arch = "aarch64")]
             {
                 if hmode != 0 {
-                    let row = (b + (j * BUF_STRIDE) as isize) as usize;
+                    let row = (b + (j * sstride) as isize) as usize;
                     crate::neon::single_horizontal(src, row, w, hmode, rnd, dst, drow);
                     continue;
                 }
             }
             for i in 0..w {
-                let off = b + (j * BUF_STRIDE + i) as isize;
+                let off = b + (j * sstride + i) as isize;
                 let v = mspel_filter(src, off, 1, hmode, rnd);
                 dst[drow + i] = v.clamp(0, 255) as u8;
             }
@@ -187,6 +197,7 @@ fn hpel_mc(
     w: usize,
     src: &[u8],
     base: usize,
+    sstride: usize,
     dxy: usize,
     rnd: bool,
 ) {
@@ -207,7 +218,7 @@ fn hpel_mc(
     match (hm, vm) {
         (false, false) => {
             for j in 0..w {
-                let s = base + j * BUF_STRIDE;
+                let s = base + j * sstride;
                 let d = (dy + j) * dstride + dx;
                 for (a, b) in dst[d..d + w].iter_mut().zip(src[s..s + w].iter()) {
                     *a = *b;
@@ -216,7 +227,7 @@ fn hpel_mc(
         }
         (true, false) => {
             for j in 0..w {
-                let s = base + j * BUF_STRIDE;
+                let s = base + j * sstride;
                 let d = (dy + j) * dstride + dx;
                 #[cfg(target_arch = "aarch64")]
                 crate::neon::hpel_avg2_row(src, s, dst, d, w, !rnd);
@@ -228,32 +239,89 @@ fn hpel_mc(
         }
         (false, true) => {
             for j in 0..w {
-                let s = base + j * BUF_STRIDE;
+                let s = base + j * sstride;
                 let d = (dy + j) * dstride + dx;
                 // 竖直方向的邻居跨行 —— 行拷到本地再走同一套横向内核最省事；
                 // 但逐像素标量保留（这条在采样里占比小）。
                 for i in 0..w {
-                    dst[d + i] = avg2(src[s + i] as i32, src[s + i + BUF_STRIDE] as i32) as u8;
+                    dst[d + i] = avg2(src[s + i] as i32, src[s + i + sstride] as i32) as u8;
                 }
             }
         }
         (true, true) => {
             for j in 0..w {
-                let s = base + j * BUF_STRIDE;
+                let s = base + j * sstride;
                 let d = (dy + j) * dstride + dx;
                 #[cfg(target_arch = "aarch64")]
-                crate::neon::hpel_avg4_row(src, s, dst, d, w, r4 as u32);
+                crate::neon::hpel_avg4_row_stride(src, s, dst, d, w, r4 as u32, sstride);
                 #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..w {
                     dst[d + i] = avg4(
                         src[s + i] as i32,
                         src[s + i + 1] as i32,
-                        src[s + i + BUF_STRIDE] as i32,
-                        src[s + i + BUF_STRIDE + 1] as i32,
+                        src[s + i + sstride] as i32,
+                        src[s + i + sstride + 1] as i32,
                     ) as u8;
                 }
             }
         }
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn interp_luma16(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    base: usize,
+    sstride: usize,
+    qspel: bool,
+    mx: u32,
+    my: u32,
+    dxy_hpel: usize,
+    rnd: i32,
+    rnd_bit: bool,
+) {
+    if qspel {
+        let mut tmp = [0i16; (16 + 3) * 16];
+        mspel_mc::<16>(
+            dst, dstride, dx, dy, src, base, sstride, mx & 3, my & 3, rnd, &mut tmp,
+        );
+    } else {
+        hpel_mc(
+            dst, dstride, dx, dy, 16, src, base, sstride, dxy_hpel, rnd_bit,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp_luma8(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    base: usize,
+    sstride: usize,
+    qspel: bool,
+    mx: u32,
+    my: u32,
+    dxy_hpel: usize,
+    rnd: i32,
+    rnd_bit: bool,
+) {
+    if qspel {
+        let mut tmp = [0i16; (8 + 3) * 8];
+        mspel_mc::<8>(
+            dst, dstride, dx, dy, src, base, sstride, mx & 3, my & 3, rnd, &mut tmp,
+        );
+    } else {
+        hpel_mc(
+            dst, dstride, dx, dy, 8, src, base, sstride, dxy_hpel, rnd_bit,
+        );
     }
 }
 
@@ -595,35 +663,52 @@ impl Ctx<'_, '_> {
         // 上面那条只管 `mv == (0, 0)`；这里把同一个理由推广到任意整像素 MV。
         // 色度不走这条（它的 MV 是 `(mx + (mx&3==3)) >> 1`，整像素亮度照样可能出半像素色度）。
         if !self.try_integer_luma(dir, dx, dy, mx, my, avg) {
-            let mut buf = [0u8; BUF * BUF];
             let k = 17 + 2 * mspel;
-            self.load_ref(dir, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
-            if use_ic {
-                self.apply_ic(dir, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
-            }
-            let base = mspel * BUF_STRIDE + mspel;
-            let dxy_mspel = (((my & 3) << 2) | (mx & 3)) as usize;
+            let x0 = src_x - mspel as i32;
+            let y0 = src_y - mspel as i32;
+            let pw = (self.mb_width * 16) as i32;
+            let ph = (self.mb_height * 16) as i32;
+            let direct = !use_ic && x0 >= 0 && y0 >= 0 && x0 + k as i32 <= pw && y0 + k as i32 <= ph;
+            let qspel = mspel != 0;
             let dxy_hpel = ((my & 2) | ((mx & 2) >> 1)) as usize;
+            let (hx, hy) = ((mx & 3) as u32, (my & 3) as u32);
             if avg {
                 // 先算到临时块里，再与帧里已有的那一份平均（上游 `op_avg`：
                 // `(a + b + 1) >> 1`，`b` 是**已经夹到 0..255** 的插值结果）。
                 let mut tmp = [0u8; 16 * 16];
-                if mspel != 0 {
-                    let mut tmpi = [0i16; (16 + 3) * 16];
-                    mspel_mc::<16>(
+                if direct {
+                    let src = if dir == 0 {
+                        &self.ref_planes.y
+                    } else {
+                        &self.next_planes.y
+                    };
+                    let base = src_y as usize * stride + src_x as usize;
+                    interp_luma16(
+                        &mut tmp, 16, 0, 0, src, base, stride, qspel, hx, hy, dxy_hpel, rnd,
+                        rnd_bit,
+                    );
+                } else {
+                    let mut buf = [0u8; BUF * BUF];
+                    self.load_ref(dir, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
+                    if use_ic {
+                        self.apply_ic(dir, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
+                    }
+                    let base = mspel * BUF_STRIDE + mspel;
+                    interp_luma16(
                         &mut tmp,
                         16,
                         0,
                         0,
                         &buf,
                         base,
-                        (dxy_mspel & 3) as u32,
-                        (dxy_mspel >> 2) as u32,
+                        BUF_STRIDE,
+                        qspel,
+                        hx,
+                        hy,
+                        dxy_hpel,
                         rnd,
-                        &mut tmpi,
+                        rnd_bit,
                     );
-                } else {
-                    hpel_mc(&mut tmp, 16, 0, 0, 16, &buf, base, dxy_hpel, rnd_bit);
                 }
                 let dst = self.plane_mut(0);
                 for j in 0..16 {
@@ -632,25 +717,40 @@ impl Ctx<'_, '_> {
                         dst[o] = ((dst[o] as u32 + tmp[j * 16 + i] as u32 + 1) >> 1) as u8;
                     }
                 }
-            } else {
-                let dst = self.plane_mut(0);
-                if mspel != 0 {
-                    let mut tmp = [0i16; (16 + 3) * 16];
-                    mspel_mc::<16>(
-                        dst,
-                        stride,
-                        dx,
-                        dy,
-                        &buf,
-                        base,
-                        (dxy_mspel & 3) as u32,
-                        (dxy_mspel >> 2) as u32,
-                        rnd,
-                        &mut tmp,
-                    );
+            } else if direct {
+                let (src, dst) = if dir == 0 {
+                    (&self.ref_planes.y, &mut self.planes.y)
                 } else {
-                    hpel_mc(dst, stride, dx, dy, 16, &buf, base, dxy_hpel, rnd_bit);
+                    (&self.next_planes.y, &mut self.planes.y)
+                };
+                let base = src_y as usize * stride + src_x as usize;
+                interp_luma16(
+                    dst, stride, dx, dy, src, base, stride, qspel, hx, hy, dxy_hpel, rnd,
+                    rnd_bit,
+                );
+            } else {
+                let mut buf = [0u8; BUF * BUF];
+                self.load_ref(dir, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
+                if use_ic {
+                    self.apply_ic(dir, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
                 }
+                let base = mspel * BUF_STRIDE + mspel;
+                let dst = self.plane_mut(0);
+                interp_luma16(
+                    dst,
+                    stride,
+                    dx,
+                    dy,
+                    &buf,
+                    base,
+                    BUF_STRIDE,
+                    qspel,
+                    hx,
+                    hy,
+                    dxy_hpel,
+                    rnd,
+                    rnd_bit,
+                );
             }
         }
 
@@ -679,6 +779,66 @@ impl Ctx<'_, '_> {
                         } else {
                             copy_row_k::<8>(dst, d, src, s);
                         }
+                    }
+                }
+                return;
+            }
+        }
+        if !use_ic && uvsrc_x >= 0 && uvsrc_y >= 0 {
+            let (ux, uy) = (uvsrc_x as usize, uvsrc_y as usize);
+            let (cw, ch) = (self.mb_width * 8, self.mb_height * 8);
+            if ux + 9 <= cw && uy + 9 <= ch {
+                let base = uy * cstride + ux;
+                for plane in [1usize, 2] {
+                    if avg {
+                        let mut tmp = [0u8; 8 * 8];
+                        {
+                            let src = match (dir, plane) {
+                                (0, 1) => &self.ref_planes.u,
+                                (0, _) => &self.ref_planes.v,
+                                (_, 1) => &self.next_planes.u,
+                                (_, _) => &self.next_planes.v,
+                            };
+                            chroma_mc(
+                                &mut tmp,
+                                8,
+                                0,
+                                0,
+                                src,
+                                base,
+                                cstride,
+                                cdx_q << 1,
+                                cdy_q << 1,
+                                rnd_bit,
+                            );
+                        }
+                        let dst = self.plane_mut(plane);
+                        for j in 0..8 {
+                            for i in 0..8 {
+                                let o = (cdy + j) * cstride + cdx + i;
+                                dst[o] =
+                                    ((dst[o] as u32 + tmp[j * 8 + i] as u32 + 1) >> 1) as u8;
+                            }
+                        }
+                    } else {
+                        let (src, dst) = match (dir, plane) {
+                            (0, 1) => (&self.ref_planes.u, &mut self.planes.u),
+                            (0, _) => (&self.ref_planes.v, &mut self.planes.v),
+                            (_, 1) => (&self.next_planes.u, &mut self.planes.u),
+                            (_, _) => (&self.next_planes.v, &mut self.planes.v),
+                        };
+                        chroma_mc(
+                            dst,
+                            cstride,
+                            cdx,
+                            cdy,
+                            src,
+                            base,
+                            cstride,
+                            cdx_q << 1,
+                            cdy_q << 1,
+                            rnd_bit,
+                        );
                     }
                 }
                 return;
@@ -745,37 +905,49 @@ impl Ctx<'_, '_> {
         let mut src_y = by as i32 + (my >> 2);
         src_x = src_x.clamp(-16, (self.mb_width * 16) as i32);
         src_y = src_y.clamp(-16, (self.mb_height * 16) as i32);
-        let mut buf = [0u8; BUF * BUF];
         let k = 9 + 2 * mspel;
-        self.load_ref(0, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
-        if self.use_ic {
-            self.apply_ic(0, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
-        }
-        let base = mspel * BUF_STRIDE + mspel;
         let stride = self.plane_stride(0);
         let dx = mbx * 16 + (n & 1) * 8;
         let dy = mby * 16 + (n & 2) * 4;
         let rnd = self.hdr.rnd as i32;
         let rnd_bit = self.hdr.rnd;
-        let dst = self.plane_mut(0);
-        if mspel != 0 {
-            let dxy = (((my & 3) << 2) | (mx & 3)) as usize;
-            let mut tmp = [0i16; (8 + 3) * 8];
-            mspel_mc::<8>(
+        let x0 = src_x - mspel as i32;
+        let y0 = src_y - mspel as i32;
+        let pw = (self.mb_width * 16) as i32;
+        let ph = (self.mb_height * 16) as i32;
+        let direct = !self.use_ic && x0 >= 0 && y0 >= 0 && x0 + k as i32 <= pw && y0 + k as i32 <= ph;
+        let qspel = mspel != 0;
+        let dxy_hpel = ((my & 2) | ((mx & 2) >> 1)) as usize;
+        let (hx, hy) = ((mx & 3) as u32, (my & 3) as u32);
+        if direct {
+            let base = src_y as usize * stride + src_x as usize;
+            let (src, dst) = (&self.ref_planes.y, &mut self.planes.y);
+            interp_luma8(
+                dst, stride, dx, dy, src, base, stride, qspel, hx, hy, dxy_hpel, rnd, rnd_bit,
+            );
+        } else {
+            let mut buf = [0u8; BUF * BUF];
+            self.load_ref(0, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
+            if self.use_ic {
+                self.apply_ic(0, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
+            }
+            let base = mspel * BUF_STRIDE + mspel;
+            let dst = self.plane_mut(0);
+            interp_luma8(
                 dst,
                 stride,
                 dx,
                 dy,
                 &buf,
                 base,
-                (dxy & 3) as u32,
-                (dxy >> 2) as u32,
+                BUF_STRIDE,
+                qspel,
+                hx,
+                hy,
+                dxy_hpel,
                 rnd,
-                &mut tmp,
+                rnd_bit,
             );
-        } else {
-            let dxy = ((my & 2) | ((mx & 2) >> 1)) as usize;
-            hpel_mc(dst, stride, dx, dy, 8, &buf, base, dxy, rnd_bit);
         }
     }
 
@@ -879,6 +1051,23 @@ impl Ctx<'_, '_> {
                     for j in 0..8 {
                         copy_row_k::<8>(dst, (dy + j) * cstride + dx, src, (uy + j) * cstride + ux);
                     }
+                }
+                return;
+            }
+        }
+        if !self.use_ic && uvsrc_x >= 0 && uvsrc_y >= 0 {
+            let (ux, uy) = (uvsrc_x as usize, uvsrc_y as usize);
+            let (cw, ch) = (self.mb_width * 8, self.mb_height * 8);
+            if ux + 9 <= cw && uy + 9 <= ch {
+                let base = uy * cstride + ux;
+                let rnd_bit = self.hdr.rnd;
+                {
+                    let (src, dst) = (&self.ref_planes.u, &mut self.planes.u);
+                    chroma_mc(dst, cstride, dx, dy, src, base, cstride, cx, cy, rnd_bit);
+                }
+                {
+                    let (src, dst) = (&self.ref_planes.v, &mut self.planes.v);
+                    chroma_mc(dst, cstride, dx, dy, src, base, cstride, cx, cy, rnd_bit);
                 }
                 return;
             }

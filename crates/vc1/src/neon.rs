@@ -83,9 +83,29 @@ pub fn vertical_pass(
     r: i32,
     tmp: &mut [i16],
 ) {
+    vertical_pass_stride(src, row0, n, vmode, shift, r, tmp, BUF_STRIDE);
+}
+
+/// 同 [`vertical_pass`]，但源缓冲行距由调用方给（可直接读参考帧，省一次 load_ref 拷贝）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_pass_stride(
+    src: &[u8],
+    row0: usize,
+    n: usize,
+    vmode: u32,
+    shift: i32,
+    r: i32,
+    tmp: &mut [i16],
+    sstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(vmode);
     unsafe {
         use std::arch::aarch64::*;
+        let p0 = src.as_ptr().add(row0);
+        let p1 = p0.add(sstride);
+        let p2 = p0.add(2 * sstride);
+        let p3 = p0.add(3 * sstride);
         let cv = (
             vdupq_n_s16(c0 as i16),
             vdupq_n_s16(c1 as i16),
@@ -100,16 +120,10 @@ pub fn vertical_pass(
             let last = n - 8;
             let mut i = 0usize;
             loop {
-                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(row0 + i))));
-                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                    src.as_ptr().add(row0 + i + BUF_STRIDE),
-                )));
-                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                    src.as_ptr().add(row0 + i + 2 * BUF_STRIDE),
-                )));
-                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                    src.as_ptr().add(row0 + i + 3 * BUF_STRIDE),
-                )));
+                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
+                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
+                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
+                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p3.add(i))));
                 let acc = mac4_i16(a, b, c, d, cv);
                 let out = vshlq_s16(vaddq_s16(acc, r8), sh);
                 vst1q_s16(tmp.as_mut_ptr().add(i), out);
@@ -121,7 +135,7 @@ pub fn vertical_pass(
         } else {
             for i in 0..n {
                 let s = |k: isize| {
-                    i32::from(src[(row0 as isize + i as isize + k * BUF_STRIDE as isize) as usize])
+                    i32::from(src[(row0 as isize + i as isize + k * sstride as isize) as usize])
                 };
                 let v = c0 * s(0) + c1 * s(1) + c2 * s(2) + c3 * s(3);
                 tmp[i] = ((v + r) >> shift) as i16;
@@ -227,10 +241,30 @@ pub fn single_vertical(
     dst: &mut [u8],
     drow: usize,
 ) {
+    single_vertical_stride(src, row0, w, vmode, r, dst, drow, BUF_STRIDE);
+}
+
+/// 同 [`single_vertical`]，但源缓冲行距由调用方给。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn single_vertical_stride(
+    src: &[u8],
+    row0: usize,
+    w: usize,
+    vmode: u32,
+    r: i32,
+    dst: &mut [u8],
+    drow: usize,
+    sstride: usize,
+) {
     let (c0, c1, c2, c3) = taps(vmode);
     let (bias, shift) = bias_shift(vmode, r);
     unsafe {
         use std::arch::aarch64::*;
+        let p0 = src.as_ptr().add(row0);
+        let pm = p0.sub(sstride);
+        let p1 = p0.add(sstride);
+        let p2 = p0.add(2 * sstride);
         let cv = (
             vdupq_n_s16(c0 as i16),
             vdupq_n_s16(c1 as i16),
@@ -241,18 +275,11 @@ pub fn single_vertical(
         let sh = vdupq_n_s16(-shift as i16);
         let mut i = 0usize;
         while i + 8 <= w {
-            // ⚠️ 系数 c0 打在 **s(-1)** 上：行基址要上移一行（第一版差一行，
-            // A/B 测试当场抓住：224 vs 87）。
-            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                src.as_ptr().add(row0 - BUF_STRIDE + i),
-            )));
-            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(row0 + i))));
-            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                src.as_ptr().add(row0 + i + BUF_STRIDE),
-            )));
-            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                src.as_ptr().add(row0 + i + 2 * BUF_STRIDE),
-            )));
+            // ⚠️ 系数 c0 打在 **s(-1)** 上：行基址要上移一行。
+            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(pm.add(i))));
+            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p0.add(i))));
+            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p1.add(i))));
+            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p2.add(i))));
             let acc = mac4_i16(a, b, c, d, cv);
             let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
             // 饱和窄化到 u8 恰好等于 clamp(0,255)。
@@ -261,7 +288,7 @@ pub fn single_vertical(
         }
         while i < w {
             let off = (row0 + i) as isize;
-            let s = |k: isize| i32::from(src[(off + k * BUF_STRIDE as isize) as usize]);
+            let s = |k: isize| i32::from(src[(off + k * sstride as isize) as usize]);
             dst[drow + i] = mspel_scalar(s, vmode, r).clamp(0, 255) as u8;
             i += 1;
         }
@@ -410,6 +437,21 @@ pub fn hpel_avg2_row(src: &[u8], s: usize, dst: &mut [u8], d: usize, w: usize, r
 /// u16 域求和（4×255 + 2 不溢出），右移两位再窄化 —— 与标量 i32 逐位一致。
 #[cfg(target_arch = "aarch64")]
 pub fn hpel_avg4_row(src: &[u8], s: usize, dst: &mut [u8], d: usize, w: usize, r4: u32) {
+    hpel_avg4_row_stride(src, s, dst, d, w, r4, BUF_STRIDE);
+}
+
+/// 同 [`hpel_avg4_row`]，但源缓冲行距由调用方给。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn hpel_avg4_row_stride(
+    src: &[u8],
+    s: usize,
+    dst: &mut [u8],
+    d: usize,
+    w: usize,
+    r4: u32,
+    sstride: usize,
+) {
     unsafe {
         use std::arch::aarch64::*;
         let bias = vdupq_n_u16(r4 as u16);
@@ -417,8 +459,8 @@ pub fn hpel_avg4_row(src: &[u8], s: usize, dst: &mut [u8], d: usize, w: usize, r
         while i + 16 <= w {
             let t0 = vld1q_u8(src.as_ptr().add(s + i));
             let t1 = vld1q_u8(src.as_ptr().add(s + i + 1));
-            let t2 = vld1q_u8(src.as_ptr().add(s + i + BUF_STRIDE));
-            let t3 = vld1q_u8(src.as_ptr().add(s + i + BUF_STRIDE + 1));
+            let t2 = vld1q_u8(src.as_ptr().add(s + i + sstride));
+            let t3 = vld1q_u8(src.as_ptr().add(s + i + sstride + 1));
             let ab = vaddl_u8(vget_low_u8(t0), vget_low_u8(t1));
             let cd = vaddl_u8(vget_low_u8(t2), vget_low_u8(t3));
             let abh = vaddl_high_u8(t0, t1);
@@ -435,8 +477,8 @@ pub fn hpel_avg4_row(src: &[u8], s: usize, dst: &mut [u8], d: usize, w: usize, r
             let o = s + i;
             dst[d + i] = ((i32::from(src[o])
                 + i32::from(src[o + 1])
-                + i32::from(src[o + BUF_STRIDE])
-                + i32::from(src[o + BUF_STRIDE + 1])
+                + i32::from(src[o + sstride])
+                + i32::from(src[o + sstride + 1])
                 + r4 as i32)
                 >> 2) as u8;
             i += 1;
