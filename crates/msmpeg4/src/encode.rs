@@ -487,6 +487,7 @@ impl Encoder {
                 let mut cbp = 0u32;
                 for n in 0..6usize {
                     let mut res = [0i32; 64];
+                    let mut diff_or = 0u8;
                     if n < 4 {
                         let ox = mbx * 16 + (n & 1) * 8;
                         let oy = mby * 16 + (n >> 1) * 8;
@@ -501,6 +502,7 @@ impl Encoder {
                                 .zip(src.iter().zip(prd.iter()))
                             {
                                 *o = s as i32 - d as i32;
+                                diff_or |= s ^ d;
                             }
                         }
                     } else {
@@ -515,8 +517,14 @@ impl Encoder {
                                 .zip(src.iter().zip(pre.iter()))
                             {
                                 *o = s as i32 - d as i32;
+                                diff_or |= s ^ d;
                             }
                         }
+                    }
+                    // 残差全零的块：DCT 与量化都给全零系数，直接跳过两趟。
+                    // `qb[n]` 初值就是零，`clamped`/`max_coef`/cbp 都不受影响。
+                    if diff_or == 0 {
+                        continue;
                     }
                     let mut coef = [0i32; 64];
                     fdct_i(&res, 8, &mut coef);
