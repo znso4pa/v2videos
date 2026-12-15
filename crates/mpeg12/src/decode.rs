@@ -782,20 +782,20 @@ fn idct_residual(block: &[i32; 64]) -> [i32; 64] {
     const W7: u32 = 4520;
     const ROW_SHIFT: u32 = 11;
 
-    // 输入截成 int16（与 ffmpeg 的反量化缓冲区同宽）。
+    // 输入截成 int16（与 ffmpeg 的反量化缓冲区同宽）；行通道直接读 `block`，
+    // 不再先整块拷进 `b` 再原地覆盖（那 64 次写读是白做的）。
     let mut b = [0i32; 64];
-    for (dst, src) in b.iter_mut().zip(block) {
-        *dst = *src as i16 as i32;
-    }
 
     // ---- 行通道（水平频率 u）----
     for v in 0..8 {
+        let src = &block[v * 8..v * 8 + 8];
+        let val = |i: usize| src[i] as i16 as i32;
         let r = &mut b[v * 8..v * 8 + 8];
-        let u = |i: usize| r[i] as u32; // 负数系数转无符号（与 C 的 (SUINT) 相同）
+        let u = |i: usize| val(i) as u32; // 负数系数转无符号（与 C 的 (SUINT) 相同）
         // ① DC-only 捷径：1..7 全为 0 时，8 个输出都是 (dc*8) as i16。
-        if r[1] == 0 && r[2] == 0 && r[3] == 0 && r[4] == 0 && r[5] == 0 && r[6] == 0 && r[7] == 0
+        if val(1) == 0 && val(2) == 0 && val(3) == 0 && val(4) == 0 && val(5) == 0 && val(6) == 0 && val(7) == 0
         {
-            let flat = (r[0].wrapping_mul(8)) as i16 as i32;
+            let flat = (val(0).wrapping_mul(8)) as i16 as i32;
             r.fill(flat);
             continue;
         }
@@ -818,7 +818,7 @@ fn idct_residual(block: &[i32; 64]) -> [i32; 64] {
         b3 = b3.wrapping_sub(W5.wrapping_mul(u(3)));
 
         // 4..7 全 0 时跳过（加 0 是空操作，纯优化）。
-        if r[4] != 0 || r[5] != 0 || r[6] != 0 || r[7] != 0 {
+        if val(4) != 0 || val(5) != 0 || val(6) != 0 || val(7) != 0 {
             a0 = a0.wrapping_add(W4.wrapping_mul(u(4)).wrapping_add(W6.wrapping_mul(u(6))));
             a1 = a1.wrapping_sub(W4.wrapping_mul(u(4)).wrapping_add(W2.wrapping_mul(u(6))));
             a2 = a2.wrapping_sub(W4.wrapping_mul(u(4)).wrapping_sub(W2.wrapping_mul(u(6))));
