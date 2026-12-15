@@ -104,6 +104,14 @@ pub struct Encoder {
     mv_grid: Grid<(i32, i32)>,
     /// 上一帧的**重建**（P 帧运动补偿的参考）。`None` = 还没编过 I 帧。
     ref_planes: Option<Planes>,
+    /// 待复用的重建帧缓冲（上一帧参考被替换下来后留着，下一帧直接用）。
+    spare_planes: Option<Planes>,
+    /// 补齐到宏块对齐的 Y/U/V 缓冲（跨帧复用，省每帧分配与清零）。
+    pad_y: Vec<u8>,
+    pad_u: Vec<u8>,
+    pad_v: Vec<u8>,
+    /// I 帧第一趟存系数用的 scratch（跨帧复用）。
+    coeff_scratch: Vec<[i32; 64]>,
     /// 上一帧实际用的 qscale（`pick_qscale` 抬高过的话会不一样）。
     pub last_qscale: u8,
     /// **上一帧里走了帧内路径的宏块数**（P 帧判决的结果；I 帧恒为全部）。
@@ -125,6 +133,11 @@ impl Encoder {
             coded: Grid::new(1, 1),
             mv_grid: Grid::new(1, 1),
             ref_planes: None,
+            spare_planes: None,
+            pad_y: Vec::new(),
+            pad_u: Vec::new(),
+            pad_v: Vec::new(),
+            coeff_scratch: Vec::new(),
             last_qscale: cfg.qscale,
             intra_mbs_last: 0,
             last_key_frame: false,
@@ -146,21 +159,29 @@ impl Encoder {
         let (pw, ph) = (mb_w * 16, mb_h * 16);
 
         // ---- 补齐到宏块对齐（边缘复制，和 MC 的边缘处理同思路）----
-        let (y, u, v) = pad_planes(frame, pw, ph);
+        {
+            let (py, pu, pv) = (&mut self.pad_y, &mut self.pad_u, &mut self.pad_v);
+            pad_planes_into(frame, pw, ph, py, pu, pv);
+        }
 
         // ---- 逐块正向 DCT（qscale 要等看完系数极值才能定，所以先存下来）----
-        let mut coeffs: Vec<[i32; 64]> = Vec::with_capacity(mb_w * mb_h * 6);
+        let mut coeffs = std::mem::take(&mut self.coeff_scratch);
+        coeffs.clear();
+        coeffs.reserve(mb_w * mb_h * 6);
         let mut max_ac = 0i32;
-        for mby in 0..mb_h {
-            for mbx in 0..mb_w {
-                for n in 0..6usize {
-                    let (plane, stride, px, py) = block_at(&y, &u, &v, pw, mbx, mby, n);
-                    let mut c = [0i32; 64];
-                    fdct(&plane[py * stride + px..], stride, &mut c);
-                    for k in 1..64 {
-                        max_ac = max_ac.max(c[k].abs());
+        {
+            let (y, u, v) = (&self.pad_y, &self.pad_u, &self.pad_v);
+            for mby in 0..mb_h {
+                for mbx in 0..mb_w {
+                    for n in 0..6usize {
+                        let (plane, stride, px, py) = block_at(y, u, v, pw, mbx, mby, n);
+                        let mut c = [0i32; 64];
+                        fdct(&plane[py * stride + px..], stride, &mut c);
+                        for k in 1..64 {
+                            max_ac = max_ac.max(c[k].abs());
+                        }
+                        coeffs.push(c);
                     }
-                    coeffs.push(c);
                 }
             }
         }
@@ -199,7 +220,11 @@ impl Encoder {
 
         // 重建缓冲：P 帧运动补偿参考的是**重建后**的帧，不是原图 ——
         // 有损编码里解码端只能拿到重建值，参考它才不会漂移。
-        let mut cur = Planes::new(pw, ph);
+        // 缓冲跨帧复用（每个像素都会被覆盖，不必清零）。
+        let mut cur = match self.spare_planes.take() {
+            Some(p) if p.pw == pw && p.ph == ph => p,
+            _ => Planes::new(pw, ph),
+        };
 
         // slice_height = mb_height → 只有第 0 行是片首行
         for mby in 0..mb_h {
@@ -287,7 +312,8 @@ impl Encoder {
             }
         }
 
-        self.ref_planes = Some(cur);
+        self.spare_planes = self.ref_planes.replace(cur);
+        self.coeff_scratch = coeffs;
         Ok(wtr.finish())
     }
 
@@ -342,10 +368,11 @@ impl Encoder {
         loop {
             let (stream, reconstructed, clamped, max_coef) = self.encode_p_frame_at(frame, q)?;
             if !clamped || q >= 31 {
-                self.ref_planes = Some(reconstructed);
+                self.spare_planes = self.ref_planes.replace(reconstructed);
                 self.last_qscale = q;
                 return Ok(stream);
             }
+            self.spare_planes = Some(reconstructed);
             let need = ((max_coef as f64) / (2.0 * MAX_ESCAPE_LEVEL as f64)).ceil() as i64;
             q = q.max(need.clamp(1, 31) as u8);
         }
@@ -372,7 +399,11 @@ impl Encoder {
             return Err(Error::Bad("参考帧尺寸与当前帧不一致"));
         }
 
-        let (y, u, v) = pad_planes(frame, pw, ph);
+        {
+            let (py, pu, pv) = (&mut self.pad_y, &mut self.pad_u, &mut self.pad_v);
+            pad_planes_into(frame, pw, ph, py, pu, pv);
+        }
+        let (y, u, v) = (&self.pad_y, &self.pad_u, &self.pad_v);
 
         let q = q_target as i32;
         let qmul = q << 1;
@@ -395,7 +426,10 @@ impl Encoder {
         // P 帧恒用带舍入的插值，理由见上面的函数注释。
         let no_rounding = false;
 
-        let mut cur = Planes::new(pw, ph);
+        let mut cur = match self.spare_planes.take() {
+            Some(p) if p.pw == pw && p.ph == ph => p,
+            _ => Planes::new(pw, ph),
+        };
         self.mv_grid = Grid::new(mb_w, mb_h);
         // **DC 网格每帧重置 1024**（与解码端同款：P 帧里帧内宏块的 DC 预测
         // 从这张网格读 —— 不重置会把上一帧的 DC 带进来，预测全偏）。
@@ -545,7 +579,7 @@ impl Encoder {
                     for n in 0..6usize {
                         let luma = n < 4;
                         let scale = if luma { y_dc_scale } else { c_dc_scale };
-                        let (plane, stride, px, py) = block_at(&y, &u, &v, pw, mbx, mby, n);
+                        let (plane, stride, px, py) = block_at(y, u, v, pw, mbx, mby, n);
                         let mut coef = [0i32; 64];
                         fdct(&plane[py * stride + px..], stride, &mut coef);
                         let mut blk = [0i32; 64];
@@ -1015,14 +1049,24 @@ fn motion_estimate(
 /// 菱形搜索最多走几步（每步 2 像素）—— 上限只是防跑飞，实际都在「不再改善」处就停。
 const DIAMOND_STEPS: usize = 8;
 
-/// 补齐到宏块对齐的 YUV420P 平面（边缘复制）。
-fn pad_planes(frame: &Frame, pw: usize, ph: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+/// 补齐到宏块对齐的 YUV420P 平面（边缘复制），写进可复用的缓冲。
+fn pad_planes_into(
+    frame: &Frame,
+    pw: usize,
+    ph: usize,
+    out_y: &mut Vec<u8>,
+    out_u: &mut Vec<u8>,
+    out_v: &mut Vec<u8>,
+) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     // 逐行 `copy_from_slice` + 只把**右边那一列**补成最后一列像素 ——
     // 值与原版逐像素 `min()` 完全相同（`c.min(sw-1)` 对 c ≥ sw 就是 `sw-1`），
     // 但内层不再是带 `min` 的标量循环，是一行 memcpy。
-    let pad = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| {
-        let mut out = vec![0u8; dw * dh];
+    let pad = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u8>| {
+        let need = dw * dh;
+        if out.len() != need {
+            out.resize(need, 0);
+        }
         for r in 0..dh {
             let sr = r.min(sh - 1);
             let row = &mut out[r * dw..(r + 1) * dw];
@@ -1031,12 +1075,10 @@ fn pad_planes(frame: &Frame, pw: usize, ph: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>
                 row[sw..].fill(src[sr * sw + sw - 1]);
             }
         }
-        out
     };
-    let y = pad(&frame.y, w, h, pw, ph);
-    let u = pad(&frame.u, w / 2, h / 2, pw / 2, ph / 2);
-    let v = pad(&frame.v, w / 2, h / 2, pw / 2, ph / 2);
-    (y, u, v)
+    pad(&frame.y, w, h, pw, ph, out_y);
+    pad(&frame.u, w / 2, h / 2, pw / 2, ph / 2, out_u);
+    pad(&frame.v, w / 2, h / 2, pw / 2, ph / 2, out_v);
 }
 
 /// 宏块里第 `n` 个块在平面上的 `(平面, 行距, x, y)`。
