@@ -1217,11 +1217,32 @@ impl PState<'_> {
             n_starts += 1;
         }
 
-        // 搜索窗 = 三个起点各自的 ±`ME_RANGE`。
+        // 搜索窗 = 三个起点各自的 ±`ME_RANGE`。把每个起点的盒子先算好，
+        // 候选点只做区间比较（没有循环、没有 abs）。
+        let b0 = (
+            starts[0].0 - ME_RANGE,
+            starts[0].0 + ME_RANGE,
+            starts[0].1 - ME_RANGE,
+            starts[0].1 + ME_RANGE,
+        );
+        let b1 = (
+            starts[1].0 - ME_RANGE,
+            starts[1].0 + ME_RANGE,
+            starts[1].1 - ME_RANGE,
+            starts[1].1 + ME_RANGE,
+        );
+        let b2 = (
+            starts[2].0 - ME_RANGE,
+            starts[2].0 + ME_RANGE,
+            starts[2].1 - ME_RANGE,
+            starts[2].1 + ME_RANGE,
+        );
+        let has2 = n_starts == 3;
         let in_window = |c: (i32, i32)| -> bool {
-            let near =
-                |cx: i32, cy: i32| (c.0 - cx).abs() <= ME_RANGE && (c.1 - cy).abs() <= ME_RANGE;
-            starts[..n_starts].iter().any(|&(sx, sy)| near(sx, sy))
+            let (x, y) = c;
+            (x >= b0.0 && x <= b0.1 && y >= b0.2 && y <= b0.3)
+                || (x >= b1.0 && x <= b1.1 && y >= b1.2 && y <= b1.3)
+                || (has2 && x >= b2.0 && x <= b2.1 && y >= b2.2 && y <= b2.3)
         };
 
         // 8 个点（±2 与对角）。菱形只覆盖 `(±2,0)/(0,±2)/(±1,±1)`，
