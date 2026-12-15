@@ -1000,7 +1000,7 @@ fn write_inter_mb<S: Sink>(
 ///
 /// 与运动估计的 SAD 同量纲（都是绝对差之和），所以能直接比 —— 见 `INTRA_SKIP_RATIO`。
 /// 代价约 512 次加法/减法，而它要替代的那一趟是 6 次 DCT + 量化 + 两遍熵编码。
-fn intra_luma_ac(y: &[u8], stride: usize, mbx: usize, mby: usize) -> u64 {
+fn intra_luma_ac(y: &[u8], stride: usize, mbx: usize, mby: usize, limit: u64) -> u64 {
     let mut acc = 0u64;
     for n in 0..4usize {
         let ox = mbx * 16 + (n & 1) * 8;
@@ -1010,16 +1010,19 @@ fn intra_luma_ac(y: &[u8], stride: usize, mbx: usize, mby: usize) -> u64 {
             let row = &y[(oy + r) * stride + ox..][..8];
             sum += row.iter().map(|&p| u32::from(p)).sum::<u32>();
         }
-        let mean = (sum / 64) as i32;
+        let mean = (sum / 64) as u8;
         let mut block = 0u32;
         for r in 0..8usize {
             let row = &y[(oy + r) * stride + ox..][..8];
             block += row
                 .iter()
-                .map(|&p| (i32::from(p) - mean).unsigned_abs())
+                .map(|&p| u32::from(p.abs_diff(mean)))
                 .sum::<u32>();
         }
         acc += u64::from(block);
+        if acc > limit {
+            return acc;
+        }
     }
     acc
 }
@@ -1463,9 +1466,11 @@ impl PState<'_> {
             false
         } else {
             match self.speed {
-                0 => inter_sad >= intra_luma_ac(self.sy, self.pw, mbx, mby),
+                0 => inter_sad >= intra_luma_ac(self.sy, self.pw, mbx, mby, inter_sad),
                 1 => {
-                    inter_sad >= intra_luma_ac(self.sy, self.pw, mbx, mby).saturating_mul(2)
+                    inter_sad
+                        >= intra_luma_ac(self.sy, self.pw, mbx, mby, inter_sad / 2)
+                            .saturating_mul(2)
                 }
                 _ => false,
             }
