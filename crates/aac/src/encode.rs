@@ -480,14 +480,14 @@ struct BandCostCache {
 
 #[derive(Default)]
 struct CachedBand {
-    /// 每个 sf 的 (失真, 码本, 位数)，码本为 `NO_CB` 时还没算过。
+    /// 每个 sf 的 (失真, 码本, 位数)；有效性由 `used` 位图管。
     costs: Vec<(f32, u8, u32)>,
+    /// 本帧已经算过的 sf 位图（256 位 = 4 个 u64）。逐帧只清这 4 个字，
+    /// 不用把 256 个 `costs` 槽逐个写回未算哨兵。
+    used: [u64; 4],
     energy: f32,
     peak_power: f64,
 }
-
-/// 「这一格还没算过」的哨兵 —— 真码本只到 11，所以 `0xFF` 安全。
-const NO_CB: u8 = 0xFF;
 
 impl BandCostCache {
     fn new() -> Self {
@@ -513,10 +513,8 @@ impl BandCostCache {
                 let range = usize::from(edges[0])..usize::from(edges[1]);
                 band.energy = band_energy(&spec[range.clone()]);
                 band.peak_power = powers[range].iter().copied().fold(0.0, f64::max);
-                band.costs.resize(256, (0.0, NO_CB, 0));
-                for e in &mut band.costs {
-                    e.1 = NO_CB;
-                }
+                band.costs.resize(256, (0.0, 0, 0));
+                band.used = [0; 4];
             }
         }
     }
@@ -1945,8 +1943,12 @@ fn cached_band_cost(
     sf: u8,
     quantized: &mut Vec<i32>,
 ) -> (f32, u8, u32) {
-    let entry = &mut cached.costs[usize::from(sf)];
-    if entry.1 == NO_CB {
+    let sf_index = usize::from(sf);
+    let word = sf_index >> 6;
+    let bit = 1u64 << (sf_index & 63);
+    let valid = cached.used[word] & bit != 0;
+    let entry = &mut cached.costs[sf_index];
+    if !valid {
         // 量化对非负幅值单调，最大值量化为零时整带都为零。重建为零时，
         // 失真使用与频带能量相同的 f32 平方和。平手选第一个码本，它的零元组在表中央。
         *entry = if round_quant(cached.peak_power, f64::from(q34(sf))) == 0
@@ -1960,6 +1962,7 @@ fn cached_band_cost(
         } else {
             band_cost_rd(band, powers, sf, cached.energy, quantized)
         };
+        cached.used[word] |= bit;
     }
     *entry
 }
