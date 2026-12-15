@@ -290,6 +290,7 @@ impl Encoder {
                     rl_luma,
                     rl_chroma,
                     &qb,
+                    cbp,
                     mbx,
                     mby,
                     first_slice_line,
@@ -643,6 +644,7 @@ impl Encoder {
                         rl_intra_luma,
                         rl_inter,
                         &qb_intra,
+                        cbp_intra,
                         mbx,
                         mby,
                         first_slice_line,
@@ -749,6 +751,7 @@ fn write_intra_blocks(
     rl_luma: &RlTable,
     rl_chroma: &RlTable,
     qb: &[[i32; 64]; 6],
+    cbp: u32,
     mbx: usize,
     mby: usize,
     first_slice_line: bool,
@@ -791,7 +794,10 @@ fn write_intra_blocks(
         let total = qb[n][0];
         dc_grid.data[xy] = (total * scale) as i16;
         write_dc(w, dcv, total - pred);
-        write_ac(w, rl, &qb[n], true, 0);
+        // cbp 位为 0 = 该块没有 AC，`write_ac` 扫完也会直接返回。
+        if cbp & (1 << (5 - n)) != 0 {
+            write_ac(w, rl, &qb[n], true, 0);
+        }
     }
     Ok(())
 }
