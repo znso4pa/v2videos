@@ -477,16 +477,26 @@ impl Decoder {
         let pw = self.mb_width * 16;
         let (w, h) = (self.width as usize, self.height as usize);
         let mut y = Vec::with_capacity(w * h);
-        for r in 0..h {
-            y.extend_from_slice(&src.y[r * pw..r * pw + w]);
+        if w == pw {
+            // 显示宽度 = 宏块对齐宽度时，可见区域是三块连续内存里的前缀 —— 一次拷贝。
+            y.extend_from_slice(&src.y[..w * h]);
+        } else {
+            for r in 0..h {
+                y.extend_from_slice(&src.y[r * pw..r * pw + w]);
+            }
         }
         let cw = pw / 2;
         let (cw_vis, ch_vis) = (w.div_ceil(2), h.div_ceil(2));
         let mut u = Vec::with_capacity(cw_vis * ch_vis);
         let mut v = Vec::with_capacity(cw_vis * ch_vis);
-        for r in 0..ch_vis {
-            u.extend_from_slice(&src.u[r * cw..r * cw + cw_vis]);
-            v.extend_from_slice(&src.v[r * cw..r * cw + cw_vis]);
+        if cw_vis == cw {
+            u.extend_from_slice(&src.u[..cw_vis * ch_vis]);
+            v.extend_from_slice(&src.v[..cw_vis * ch_vis]);
+        } else {
+            for r in 0..ch_vis {
+                u.extend_from_slice(&src.u[r * cw..r * cw + cw_vis]);
+                v.extend_from_slice(&src.v[r * cw..r * cw + cw_vis]);
+            }
         }
         Frame {
             width: self.width,
