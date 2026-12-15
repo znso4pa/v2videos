@@ -226,6 +226,8 @@ impl Encoder {
             _ => Planes::new(pw, ph),
         };
 
+        // 系数缓冲跨宏块复用：每个块在写之前都会被完整赋值，不必每宏块重建。
+        let mut qb = [[0i32; 64]; 6];
         // slice_height = mb_height → 只有第 0 行是片首行
         for mby in 0..mb_h {
             let first_slice_line = mby == 0;
@@ -233,7 +235,6 @@ impl Encoder {
                 let base = (mby * mb_w + mbx) * 6;
 
                 // ---- 先量化，才知道 cbp ----
-                let mut qb = [[0i32; 64]; 6];
                 let mut cbp = 0u32;
                 for n in 0..6usize {
                     let luma = n < 4;
@@ -469,6 +470,10 @@ impl Encoder {
         // 用它直接跳到够用的 qscale。
         let mut clamped = false;
         let mut max_coef = 0i32;
+        // 系数缓冲跨宏块复用（清一次 1.5KB 而不是每宏块一次）；
+        // cbp 位为 0 的块不会被位流/重建读取，可以留着上一宏块的旧值。
+        let mut qb = [[0i32; 64]; 6];
+        let mut qb_intra = [[0i32; 64]; 6];
         for mby in 0..mb_h {
             let first_slice_line = mby == 0;
             for mbx in 0..mb_w {
@@ -484,7 +489,6 @@ impl Encoder {
                 mc_mb(&mut cur, refp, mbx, mby, mv, no_rounding);
 
                 // ---- 帧间路径：残差 → 正向 DCT → 量化 → cbp ----
-                let mut qb = [[0i32; 64]; 6];
                 let mut cbp = 0u32;
                 for n in 0..6usize {
                     let mut res = [0i32; 64];
@@ -588,7 +592,6 @@ impl Encoder {
                 // 只有真的去试帧内时才建 `qb_intra`（绝大多数宏块不试，省每宏块
                 // 1.5KB 的清零）；试赢了就地重建并 `continue`，不走帧间路径。
                 if inter_len > intra_floor {
-                    let mut qb_intra = [[0i32; 64]; 6];
                     let mut cbp_intra = 0u32;
                     for n in 0..6usize {
                         let luma = n < 4;
