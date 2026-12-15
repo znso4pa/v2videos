@@ -656,9 +656,13 @@ impl Encoder {
             intra: IntraPlan::new(),
             qb: [[0i32; 64]; 6],
         };
+        let mut res = [0i32; 64];
+        let mut coef = [0i32; 64];
+        let mut me_cur = [0u8; 256];
+        let mut me_tmp = [0u8; 256];
         for mby in 0..mb_h {
             for mbx in 0..mb_w {
-                st.mb(&mut w, mbx, mby)?;
+                st.mb(&mut w, mbx, mby, &mut res, &mut coef, &mut me_cur, &mut me_tmp)?;
             }
         }
 
@@ -1202,18 +1206,24 @@ impl PState<'_> {
     /// MV 不同 → 位流不同。所以它不是「同语义更快」：质量必须重新对账
     /// （**固定 qscale** 下比 PSNR 与体积 —— 开码率控制时不同的 MV 场会让控制器
     /// 落到不同的 qscale，比出来的差不干净）。三个起点就是为了把这一档差补回来。
-    fn motion_estimate(&mut self, mbx: usize, mby: usize, pred: (i32, i32)) -> ((i32, i32), u64) {
+    fn motion_estimate(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        pred: (i32, i32),
+        cur: &mut [u8; 256],
+        tmp: &mut [u8; 256],
+    ) -> ((i32, i32), u64) {
         let (pw, ph) = (self.pw, self.refp.ph);
         let refp = self.refp;
         // 复制成局部量：闭包要**可变借** `me_cache`，就不能再借 `self` 的别的字段。
         let sy = self.sy;
-        let mut cur = [0u8; 256];
         // 逐行拷贝（每行 16 字节）—— 值不变，少一层带边界检查的内层循环。
         for r in 0..16usize {
             let o = (mby * 16 + r) * pw + mbx * 16;
             cur[r * 16..r * 16 + 16].copy_from_slice(&sy[o..o + 16]);
         }
-        let mut tmp = [0u8; 256];
+        let cur: &[u8; 256] = cur;
         self.me_cache.next_mb();
         let cache = &mut self.me_cache;
         let mut sad_of = |mv: (i32, i32)| -> u64 {
@@ -1226,7 +1236,7 @@ impl PState<'_> {
             // 插值与 SAD 的融合版住在共享内核里（`sad_luma16`）—— 与 MP43 编码器
             // 用的是同一份，不是各写一份。
             let p = mc_params(mbx, mby, mv, pw, ph);
-            let acc = sad_luma16(&cur, refp, &p, NO_ROUNDING, &mut tmp);
+            let acc = sad_luma16(cur, refp, &p, NO_ROUNDING, tmp);
             cache.put(mv.0, mv.1, acc);
             acc
         };
@@ -1351,10 +1361,19 @@ impl PState<'_> {
     }
 
     /// 一个 P 帧宏块：三条候选（skip / 帧间 / 帧内）比位数，赢的写进位流并重建。
-    fn mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize) -> Result<()> {
+    fn mb(
+        &mut self,
+        w: &mut BitWriter,
+        mbx: usize,
+        mby: usize,
+        res: &mut [i32; 64],
+        coef: &mut [i32; 64],
+        me_cur: &mut [u8; 256],
+        me_tmp: &mut [u8; 256],
+    ) -> Result<()> {
         // ---------- 帧间候选 ----------
         let pred = self.mv_predict(mbx, mby);
-        let (mv, inter_sad) = self.motion_estimate(mbx, mby, pred);
+        let (mv, inter_sad) = self.motion_estimate(mbx, mby, pred, me_cur, me_tmp);
         let p = mc_params(mbx, mby, mv, self.pw, self.refp.ph);
         // ⚠️ **预测直接铺进 `cur`**，不落临时缓冲。
         //
@@ -1377,10 +1396,8 @@ impl PState<'_> {
             mc_chroma8(&mut cur.v, cur.pw / 2, mbx * 8, mby * 8, refp, 1, &p, NO_ROUNDING);
         }
 
-        // `res` / `coef` 提到宏块外：每块都新声明一次的话，它们的「清零」要付 6 遍
-        // （`fdct_i` 是不透明调用，LLVM 证不出它写满了 64 个 i32，于是那次 memset 留着）。
-        let mut res = [0i32; 64];
-        let mut coef = [0i32; 64];
+        // `res` / `coef` 由整帧循环传进来 —— 每宏块省掉 512 字节清零
+        // （`fdct_i` 是不透明调用，LLVM 证不出它写满了 64 个 i32）。
         let mut cbp_i = 0usize;
         for (n, slot) in self.qb.iter_mut().enumerate() {
             let mut nonzero = false;
@@ -1427,7 +1444,7 @@ impl PState<'_> {
                 slot.fill(0);
                 continue;
             }
-            fdct_i(&res, 8, &mut coef);
+            fdct_i(res, 8, coef);
             // 走**特化到帧间**的那一份：`intra` 在这里恒为 false，交给 `quantize`
             // 会多留一条运行期分支（这是整条链上最大的单项，值得绕开分发器）。
             //
