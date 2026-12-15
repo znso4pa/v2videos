@@ -654,7 +654,7 @@ fn dequantise_intra(quantised: &[i32; 64], quant: Quant) -> [i32; 64] {
 /// 反量化**一个**帧内交流系数（公式与 `dequantise_intra` 逐位相同）。
 #[inline]
 fn dequant_intra_one(level: i32, raster: usize, quant: Quant) -> i32 {
-    let mut magnitude = (level.abs() * quant.q * INTRA_MATRIX[raster] as i32) >> quant.intra_shift;
+    let mut magnitude = (level.abs() * quant.q * INTRA_MATRIX[raster & 63] as i32) >> quant.intra_shift;
     if quant.oddify {
         magnitude = (magnitude - 1) | 1;
     }
@@ -676,8 +676,9 @@ fn put_intra_coeff(
     quant: Quant,
 ) {
     if idx < 64 {
-        let v = dequant_intra_one(level, scan[idx], quant);
-        coeffs[scan[idx]] = v;
+        let raster = scan[idx] & 63;
+        let v = dequant_intra_one(level, raster, quant);
+        coeffs[raster] = v;
         *mismatch ^= v;
     }
 }
@@ -709,7 +710,7 @@ fn dequantise_inter(quantised: &[i32; 64], quant: Quant) -> [i32; 64] {
 #[inline]
 fn dequant_inter_one(level: i32, raster: usize, quant: Quant) -> i32 {
     let mut magnitude =
-        ((level.abs() * 2 + 1) * quant.q * NON_INTRA_MATRIX[raster] as i32) >> quant.inter_shift;
+        ((level.abs() * 2 + 1) * quant.q * NON_INTRA_MATRIX[raster & 63] as i32) >> quant.inter_shift;
     if quant.oddify {
         magnitude = (magnitude - 1) | 1;
     }
@@ -735,8 +736,9 @@ fn put_inter_coeff(
     quant: Quant,
 ) {
     if idx < 64 {
-        let v = dequant_inter_one(level, scan[idx], quant);
-        coeffs[scan[idx]] = v;
+        let raster = scan[idx] & 63;
+        let v = dequant_inter_one(level, raster, quant);
+        coeffs[raster] = v;
         *mismatch ^= v;
     }
 }
