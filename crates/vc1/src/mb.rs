@@ -498,6 +498,18 @@ impl Ctx<'_, '_> {
             (p.cbptab, p.tt, p.ttmbf)
         };
         let mb_pos = self.mbidx(mbx, mby);
+        // 本宏块六个块在 b8 网格上的下标与色度 DC 网格下标：循环里反复用，算一次。
+        let base = self.blk(mbx, mby, 0);
+        let b8s = self.b8_stride;
+        let blks = [
+            base,
+            base + 1,
+            base + b8s,
+            base + b8s + 1,
+            self.blk(mbx, mby, 4),
+            self.blk(mbx, mby, 5),
+        ];
+        let ch = [self.cblk(mbx, mby, 0), self.cblk(mbx, mby, 1)];
 
         let mut mquant = self.hdr.pq as i32;
         let mut block_cbp = 0u32;
@@ -541,9 +553,13 @@ impl Ctx<'_, '_> {
 
                 let mut first_block = true;
                 for i in 0..6usize {
-                    self.set_dc(mbx, mby, i, 0);
+                    let bi = blks[i];
+                    if i < 4 {
+                        self.grids.dc_luma[bi] = 0;
+                    } else {
+                        self.grids.dc_chroma[ch[i - 4]] = 0;
+                    }
                     let val = (cbp >> (5 - i)) & 1;
-                    let bi = self.blk(mbx, mby, i);
                     self.grids.mb_type[bi] = mb_intra as u8;
                     if mb_intra {
                         self.set_avail(mbx, mby, i);
@@ -564,11 +580,14 @@ impl Ctx<'_, '_> {
                 }
             } else {
                 // 跳过：整块 MV 预测 + 运动补偿，没有系数。
-                for i in 0..6usize {
-                    let bi = self.blk(mbx, mby, i);
+                for &bi in &blks {
                     self.grids.mb_type[bi] = 0;
-                    self.set_dc(mbx, mby, i, 0);
                 }
+                for &bi in &blks[..4] {
+                    self.grids.dc_luma[bi] = 0;
+                }
+                self.grids.dc_chroma[ch[0]] = 0;
+                self.grids.dc_chroma[ch[1]] = 0;
                 self.mbp.qscale[mb_pos] = 0;
                 self.pred_mv(mbx, mby, 0, 0, 0, true, false)?;
                 self.mc_1mv(mbx, mby);
@@ -583,7 +602,11 @@ impl Ctx<'_, '_> {
                 let cbp = vlc_p_cbpcy(cbptab as usize).decode(&mut self.r)? as u32;
                 for i in 0..6usize {
                     let val = (cbp >> (5 - i)) & 1;
-                    self.set_dc(mbx, mby, i, 0);
+                    if i < 4 {
+                        self.grids.dc_luma[blks[i]] = 0;
+                    } else {
+                        self.grids.dc_chroma[ch[i - 4]] = 0;
+                    }
                     if i < 4 {
                         let (mut dmv_x, mut dmv_y) = (0i32, 0i32);
                         let mut mb_intra = false;
@@ -610,7 +633,7 @@ impl Ctx<'_, '_> {
                     if i == 4 {
                         self.mc_4mv_chroma(mbx, mby);
                     }
-                    let bi = self.blk(mbx, mby, i);
+                    let bi = blks[i];
                     self.grids.mb_type[bi] = is_intra[i] as u8;
                     if !coded_inter {
                         coded_inter = !is_intra[i] && is_coded[i];
@@ -630,7 +653,7 @@ impl Ctx<'_, '_> {
                 let mut intrapred = false;
                 for i in 0..6usize {
                     if is_intra[i] {
-                        let bi = self.blk(mbx, mby, i);
+                        let bi = blks[i];
                         let wrap = self.block_wrap(i);
                         let a_ok = (mby != 0 || i == 2 || i == 3)
                             && self.grids.mb_type[bi - wrap] != 0;
@@ -669,11 +692,14 @@ impl Ctx<'_, '_> {
                     }
                 }
             } else {
-                for i in 0..6usize {
-                    let bi = self.blk(mbx, mby, i);
+                for &bi in &blks {
                     self.grids.mb_type[bi] = 0;
-                    self.set_dc(mbx, mby, i, 0);
                 }
+                for &bi in &blks[..4] {
+                    self.grids.dc_luma[bi] = 0;
+                }
+                self.grids.dc_chroma[ch[0]] = 0;
+                self.grids.dc_chroma[ch[1]] = 0;
                 for i in 0..4usize {
                     self.pred_mv(mbx, mby, i, 0, 0, false, false)?;
                     self.mc_4mv_luma(mbx, mby, i);
@@ -767,6 +793,17 @@ impl Ctx<'_, '_> {
         };
         let bfrac = self.hdr.b.as_ref().map_or(0, |b| b.bfraction);
         let mb_pos = self.mbidx(mbx, mby);
+        let base = self.blk(mbx, mby, 0);
+        let b8s = self.b8_stride;
+        let blks = [
+            base,
+            base + 1,
+            base + b8s,
+            base + b8s + 1,
+            self.blk(mbx, mby, 4),
+            self.blk(mbx, mby, 5),
+        ];
+        let ch = [self.cblk(mbx, mby, 0), self.cblk(mbx, mby, 1)];
 
         let mut mquant = self.hdr.pq as i32;
         let mut block_cbp = 0u32;
@@ -821,9 +858,13 @@ impl Ctx<'_, '_> {
             }
         }
         for i in 0..6usize {
-            let bi = self.blk(mbx, mby, i);
+            let bi = blks[i];
             self.grids.mb_type[bi] = mb_intra as u8;
-            self.set_dc(mbx, mby, i, 0);
+            if i < 4 {
+                self.grids.dc_luma[bi] = 0;
+            } else {
+                self.grids.dc_chroma[ch[i - 4]] = 0;
+            }
         }
 
         if skipped {
@@ -917,7 +958,7 @@ impl Ctx<'_, '_> {
         let mut first_block = true;
         for i in 0..6usize {
             let val = (cbp >> (5 - i)) & 1;
-            let bi = self.blk(mbx, mby, i);
+            let bi = blks[i];
             self.grids.mb_type[bi] = mb_intra as u8;
             if mb_intra {
                 self.set_avail(mbx, mby, i);
@@ -1054,12 +1095,18 @@ impl Ctx<'_, '_> {
             }
             if ac_pred {
                 // 左：取邻居的 [1..8)；上：取邻居的 [8..16)。
-                let nb = if dir { base - 16 } else { base - wrap16 };
-                let sh = if dir { 0 } else { 3 };
                 let ac = self.ac_plane(n);
-                for k in 1..8usize {
-                    let src = if dir { ac[nb + k] } else { ac[nb + 8 + k] };
-                    block[k << sh] = (block[k << sh] as i32 + src as i32) as i16;
+                if dir {
+                    let nb = base - 16;
+                    for k in 1..8usize {
+                        block[k] = (block[k] as i32 + ac[nb + k] as i32) as i16;
+                    }
+                } else {
+                    let nb = base - wrap16 + 8;
+                    for k in 1..8usize {
+                        let o = k << 3;
+                        block[o] = (block[o] as i32 + ac[nb + k] as i32) as i16;
+                    }
                 }
             }
             // 存回本块（供后面的块预测）。
@@ -1084,9 +1131,7 @@ impl Ctx<'_, '_> {
             }
         } else {
             let ac = self.ac_plane(n);
-            for k in 0..16usize {
-                ac[base + k] = 0;
-            }
+            ac[base..base + 16].fill(0);
             if ac_pred {
                 let sh = if dir { 0 } else { 3 };
                 let (dst_off, src_off) = if dir {
@@ -1215,20 +1260,33 @@ impl Ctx<'_, '_> {
                 } else {
                     0
                 };
-                let nb = if dir { base - 16 } else { base - wrap16 };
-                let sh = if dir { 0 } else { 3 };
-                {
-                    let ac = self.ac_plane(n);
+                let ac = self.ac_plane(n);
+                if dir {
+                    let nb = base - 16;
+                    if q2s != 0 && q1s != q2s {
+                        let dq = tables::DQSCALE[(q1s - 1) as usize] as i32;
+                        for k in 1..8usize {
+                            let v = (ac[nb + k] as i32 * q2s * dq + 0x20000) >> 18;
+                            block[k] = (block[k] as i32 + v) as i16;
+                        }
+                    } else {
+                        for k in 1..8usize {
+                            block[k] = (block[k] as i32 + ac[nb + k] as i32) as i16;
+                        }
+                    }
+                } else if q2s != 0 && q1s != q2s {
+                    let dq = tables::DQSCALE[(q1s - 1) as usize] as i32;
+                    let nb = base - wrap16 + 8;
                     for k in 1..8usize {
-                        let src = if dir { ac[nb + k] } else { ac[nb + 8 + k] };
-                        let v = if q2s != 0 && q1s != q2s {
-                            (src as i32 * q2s * tables::DQSCALE[(q1s - 1) as usize] as i32
-                                + 0x20000)
-                                >> 18
-                        } else {
-                            src as i32
-                        };
-                        block[k << sh] = (block[k << sh] as i32 + v) as i16;
+                        let v = (ac[nb + k] as i32 * q2s * dq + 0x20000) >> 18;
+                        let o = k << 3;
+                        block[o] = (block[o] as i32 + v) as i16;
+                    }
+                } else {
+                    let nb = base - wrap16 + 8;
+                    for k in 1..8usize {
+                        let o = k << 3;
+                        block[o] = (block[o] as i32 + ac[nb + k] as i32) as i16;
                     }
                 }
             }
@@ -1252,9 +1310,7 @@ impl Ctx<'_, '_> {
             }
         } else {
             let ac = self.ac_plane(n);
-            for k in 0..16usize {
-                ac[base + k] = 0;
-            }
+            ac[base..base + 16].fill(0);
             if use_pred {
                 let (dst_off, src_off, sh) = if dir {
                     (base, base - 16, 0)
@@ -1273,20 +1329,24 @@ impl Ctx<'_, '_> {
                 } else {
                     0
                 };
+                let rescale = q2s != 0 && q1s != q2s;
+                let dq = if rescale {
+                    tables::DQSCALE[(q1s - 1) as usize] as i32
+                } else {
+                    0
+                };
                 for k in 1..8usize {
-                    if q2s != 0 && q1s != q2s {
-                        ac[dst_off + k] = ((ac[dst_off + k] as i32
-                            * q2s
-                            * tables::DQSCALE[(q1s - 1) as usize] as i32
-                            + 0x20000)
-                            >> 18) as i16;
+                    if rescale {
+                        ac[dst_off + k] =
+                            ((ac[dst_off + k] as i32 * q2s * dq + 0x20000) >> 18) as i16;
                     }
                     let v = (ac[dst_off + k] as i32 * ac_scale) as i16;
-                    block[k << sh] = v;
+                    let mut out = v;
                     if !pquantizer && v != 0 {
                         let add = if v < 0 { -quant } else { quant };
-                        block[k << sh] = (v as i32 + add) as i16;
+                        out = (v as i32 + add) as i16;
                     }
+                    block[k << sh] = out;
                 }
             }
         }
