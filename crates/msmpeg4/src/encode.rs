@@ -201,6 +201,8 @@ impl Encoder {
         let ac_quant = AcQuantizer::new(qmul, qadd);
         let y_dc_scale = tables::OLD_Y_DC_SCALE[qscale as usize] as i32;
         let c_dc_scale = tables::C_DC_SCALE[qscale as usize] as i32;
+        let y_dc_div = DivRound::new(y_dc_scale);
+        let c_dc_div = DivRound::new(c_dc_scale);
 
         // ---- 帧头（`ff_msmpeg4_encode_picture_header` 的 I 帧分支）----
         let mut wtr = BitWriter::new();
@@ -244,11 +246,11 @@ impl Encoder {
                 let mut cbp = 0u32;
                 for n in 0..6usize {
                     let luma = n < 4;
-                    let scale = if luma { y_dc_scale } else { c_dc_scale };
+                    let dc_div = if luma { &y_dc_div } else { &c_dc_div };
                     let c = &coeffs[base + n];
                     let mut blk = [0i32; 64];
                     // DC 单独：level = round(F(0,0) / dc_scale)
-                    blk[0] = div_round(c[0], scale);
+                    blk[0] = dc_div.div_pos(c[0]);
                     // AC：反量化是 `level*qmul ± qadd`，反过来取最接近的那个 level
                     let mut has_ac = false;
                     for k in 1..64 {
@@ -425,6 +427,8 @@ impl Encoder {
         // P 帧里帧内宏块的 DC 缩放（与 I 帧/解码端同表：亮度用 OLD 表）。
         let y_dc_scale = tables::OLD_Y_DC_SCALE[q_target as usize] as i32;
         let c_dc_scale = tables::C_DC_SCALE[q_target as usize] as i32;
+        let y_dc_div = DivRound::new(y_dc_scale);
+        let c_dc_div = DivRound::new(c_dc_scale);
 
         let rl_inter = rl_table_cached(3 + self.cfg.rl_table_index as usize)?;
         // P 帧里的帧内宏块：亮度用帧内表（下标即 `rl_table_index`），色度用
@@ -606,12 +610,12 @@ impl Encoder {
                     let mut cbp_intra = 0u32;
                     for n in 0..6usize {
                         let luma = n < 4;
-                        let scale = if luma { y_dc_scale } else { c_dc_scale };
+                        let dc_div = if luma { &y_dc_div } else { &c_dc_div };
                         let (plane, stride, px, py) = block_at(y, u, v, pw, mbx, mby, n);
                         let mut coef = [0i32; 64];
                         fdct(&plane[py * stride + px..], stride, &mut coef);
                         let mut blk = [0i32; 64];
-                        blk[0] = div_round(coef[0], scale);
+                        blk[0] = dc_div.div_pos(coef[0]);
                         let mut has_ac = false;
                         for k in 1..64usize {
                             let l_raw = ac_quant.quantize(coef[k]);
@@ -1154,13 +1158,36 @@ fn block_at<'a>(
     }
 }
 
-/// 取整除法（`b > 0`，`a` 可负）—— 四舍五入、远离零。
+/// 取整除法（`b > 0`，`a` 可负）—— 四舍五入、远离零。只给测试当参照。
+#[cfg(test)]
 fn div_round(a: i32, b: i32) -> i32 {
     debug_assert!(b > 0);
     if a >= 0 {
         (a + b / 2) / b
     } else {
         -((-a + b / 2) / b)
+    }
+}
+
+/// 帧内 DC 的四舍五入除法（`b > 0`，被除数 ≥ 0）。
+/// 倒数乘法替掉 sdiv：`a + b/2` 最大约 2060、`b` 在 8..=39，穷举验证与 `/` 逐值相同。
+struct DivRound {
+    half: u32,
+    reciprocal: u64,
+}
+
+impl DivRound {
+    fn new(b: i32) -> Self {
+        Self {
+            half: (b / 2) as u32,
+            reciprocal: (1u64 << 32).div_ceil(b as u64),
+        }
+    }
+
+    #[inline]
+    fn div_pos(&self, a: i32) -> i32 {
+        let numerator = u64::from(a as u32 + self.half);
+        ((numerator * self.reciprocal) >> 32) as i32
     }
 }
 
