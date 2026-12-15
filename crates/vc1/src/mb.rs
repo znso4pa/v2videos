@@ -1058,7 +1058,7 @@ impl Ctx<'_, '_> {
 
         let ac_scale = pq * 2 + halfpq;
         let (base, wrap16) = self.ac_index(mbx, mby, n);
-        let mut i = coded as i32;
+        let mut i = coded as usize;
 
         if coded {
             let zz: &[u8; 64] = if ac_pred {
@@ -1092,11 +1092,11 @@ impl Ctx<'_, '_> {
                     esc59,
                 )?;
                 last = l;
-                i += skip as i32;
-                if i > 63 {
+                i += skip as usize;
+                if i >= 64 {
                     break;
                 }
-                block[zz[i as usize] as usize] = value as i16;
+                block[(zz[i] as usize) & 63] = value as i16;
                 i += 1;
             }
             if ac_pred {
@@ -1232,7 +1232,7 @@ impl Ctx<'_, '_> {
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
             let esc59 = self.esc59;
-            let mut i = 1i32;
+            let mut i = 1usize;
             let mut last = false;
             while !last {
                 let (l, skip, value) = decode_ac_coeff(
@@ -1247,11 +1247,11 @@ impl Ctx<'_, '_> {
                     esc59,
                 )?;
                 last = l;
-                i += skip as i32;
-                if i > 63 {
+                i += skip as usize;
+                if i >= 64 {
                     break;
                 }
-                block[zz[i as usize] as usize] = value as i16;
+                block[(zz[i] as usize) & 63] = value as i16;
                 i += 1;
             }
             if use_pred {
@@ -1426,7 +1426,7 @@ impl Ctx<'_, '_> {
             t if t == tables::TT_8X8 as u32 => {
                 pat = 0xF;
                 let zz = &self.scans.zz_8x8[0];
-                let mut i = 0i32;
+                let mut i = 0usize;
                 let mut last = false;
                 while !last {
                     let (l, skip, value) = decode_ac_coeff(
@@ -1441,11 +1441,11 @@ impl Ctx<'_, '_> {
                         esc59,
                     )?;
                     last = l;
-                    i += skip as i32;
-                    if i > 63 {
+                    i += skip as usize;
+                    if i >= 64 {
                         break;
                     }
-                    let idx = zz[i as usize] as usize;
+                    let idx = (zz[i] as usize) & 63;
                     i += 1;
                     let mut v = (value * scale) as i16;
                     if !pquantizer {
@@ -1467,7 +1467,7 @@ impl Ctx<'_, '_> {
                 let zz = &self.scans.zz_4x4;
                 for j in 0..4usize {
                     let mut last = subblkpat & (1 << (3 - j)) != 0;
-                    let mut i = 0i32;
+                    let mut i = 0usize;
                     let off = (j & 1) * 4 + (j & 2) * 16;
                     while !last {
                         let (l, skip, value) = decode_ac_coeff(
@@ -1482,11 +1482,11 @@ impl Ctx<'_, '_> {
                             esc59,
                         )?;
                         last = l;
-                        i += skip as i32;
+                        i += skip as usize;
                         if i > 15 {
                             break;
                         }
-                        let idx = zz[i as usize] as usize + off;
+                        let idx = (zz[i] as usize + off) & 63;
                         i += 1;
                         let mut v = (value * scale) as i16;
                         if !pquantizer {
@@ -1511,7 +1511,7 @@ impl Ctx<'_, '_> {
                 let zz = &self.scans.zz_8x4;
                 for j in 0..2usize {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
-                    let mut i = 0i32;
+                    let mut i = 0usize;
                     let off = j * 32;
                     while !last {
                         let (l, skip, value) = decode_ac_coeff(
@@ -1526,11 +1526,11 @@ impl Ctx<'_, '_> {
                             esc59,
                         )?;
                         last = l;
-                        i += skip as i32;
+                        i += skip as usize;
                         if i > 31 {
                             break;
                         }
-                        let idx = zz[i as usize] as usize + off;
+                        let idx = (zz[i] as usize + off) & 63;
                         i += 1;
                         let mut v = (value * scale) as i16;
                         if !pquantizer {
@@ -1556,7 +1556,7 @@ impl Ctx<'_, '_> {
                 let zz = &self.scans.zz_4x8;
                 for j in 0..2usize {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
-                    let mut i = 0i32;
+                    let mut i = 0usize;
                     let off = j * 4;
                     while !last {
                         let (l, skip, value) = decode_ac_coeff(
@@ -1571,11 +1571,11 @@ impl Ctx<'_, '_> {
                             esc59,
                         )?;
                         last = l;
-                        i += skip as i32;
+                        i += skip as usize;
                         if i > 31 {
                             break;
                         }
-                        let idx = zz[i as usize] as usize + off;
+                        let idx = (zz[i] as usize + off) & 63;
                         i += 1;
                         let mut v = (value * scale) as i16;
                         if !pquantizer {
