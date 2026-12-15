@@ -1007,17 +1007,18 @@ fn intra_luma_ac(y: &[u8], stride: usize, mbx: usize, mby: usize) -> u64 {
         let mut sum = 0u32;
         for r in 0..8usize {
             let row = &y[(oy + r) * stride + ox..][..8];
-            for &p in row {
-                sum += u32::from(p);
-            }
+            sum += row.iter().map(|&p| u32::from(p)).sum::<u32>();
         }
         let mean = (sum / 64) as i32;
+        let mut block = 0u32;
         for r in 0..8usize {
             let row = &y[(oy + r) * stride + ox..][..8];
-            for &p in row {
-                acc += (i32::from(p) - mean).unsigned_abs() as u64;
-            }
+            block += row
+                .iter()
+                .map(|&p| (i32::from(p) - mean).unsigned_abs())
+                .sum::<u32>();
         }
+        acc += u64::from(block);
     }
     acc
 }
