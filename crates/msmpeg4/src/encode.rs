@@ -159,7 +159,9 @@ impl Encoder {
         let (pw, ph) = (mb_w * 16, mb_h * 16);
 
         // ---- 补齐到宏块对齐（边缘复制，和 MC 的边缘处理同思路）----
-        {
+        // 尺寸本来对齐时直接借用输入帧，省掉整帧拷贝。
+        let aligned = pw == w && ph == h;
+        if !aligned {
             let (py, pu, pv) = (&mut self.pad_y, &mut self.pad_u, &mut self.pad_v);
             pad_planes_into(frame, pw, ph, py, pu, pv);
         }
@@ -170,7 +172,11 @@ impl Encoder {
         coeffs.reserve(mb_w * mb_h * 6);
         let mut max_ac = 0i32;
         {
-            let (y, u, v) = (&self.pad_y, &self.pad_u, &self.pad_v);
+            let (y, u, v): (&[u8], &[u8], &[u8]) = if aligned {
+                (&frame.y, &frame.u, &frame.v)
+            } else {
+                (&self.pad_y, &self.pad_u, &self.pad_v)
+            };
             for mby in 0..mb_h {
                 for mbx in 0..mb_w {
                     for n in 0..6usize {
@@ -401,11 +407,16 @@ impl Encoder {
             return Err(Error::Bad("参考帧尺寸与当前帧不一致"));
         }
 
-        {
+        let aligned = pw == w && ph == h;
+        if !aligned {
             let (py, pu, pv) = (&mut self.pad_y, &mut self.pad_u, &mut self.pad_v);
             pad_planes_into(frame, pw, ph, py, pu, pv);
         }
-        let (y, u, v) = (&self.pad_y, &self.pad_u, &self.pad_v);
+        let (y, u, v): (&[u8], &[u8], &[u8]) = if aligned {
+            (&frame.y, &frame.u, &frame.v)
+        } else {
+            (&self.pad_y, &self.pad_u, &self.pad_v)
+        };
 
         let q = q_target as i32;
         let qmul = q << 1;
