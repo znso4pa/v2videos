@@ -654,6 +654,7 @@ impl Encoder {
             rl_inter,
             me_cache: MeSadCache::new(),
             intra: IntraPlan::new(),
+            qb: [[0i32; 64]; 6],
         };
         for mby in 0..mb_h {
             for mbx in 0..mb_w {
@@ -1120,6 +1121,11 @@ struct PState<'a> {
     /// 按值从 `plan_intra` 返回会一路搬 3.5 KB（`Option` + `map` 各一次），
     /// 实测每个宏块多出 3.5 KB 的 `memmove`。
     intra: IntraPlan,
+    /// 帧间候选量化后的 6 个块 —— 常驻复用。
+    ///
+    /// 每宏块所有 64 个系数都会被量化循环写满，放在这里就省掉每宏块一次
+    /// 1.5 KB 的栈上清零（编译器看不穿循环里的分支，留着一个 `bzero`）。
+    qb: [[i32; 64]; 6],
 }
 
 impl PState<'_> {
@@ -1319,13 +1325,12 @@ impl PState<'_> {
             mc_chroma8(&mut cur.v, cur.pw / 2, mbx * 8, mby * 8, refp, 1, &p, NO_ROUNDING);
         }
 
-        let mut qb = [[0i32; 64]; 6];
         // `res` / `coef` 提到宏块外：每块都新声明一次的话，它们的「清零」要付 6 遍
         // （`fdct_i` 是不透明调用，LLVM 证不出它写满了 64 个 i32，于是那次 memset 留着）。
         let mut res = [0i32; 64];
         let mut coef = [0i32; 64];
         let mut cbp_i = 0usize;
-        for (n, slot) in qb.iter_mut().enumerate() {
+        for (n, slot) in self.qb.iter_mut().enumerate() {
             let mut nonzero = false;
             // ⚠️ **按行取切片再逐元素读**，不要写成 `plane[(oy+r)*pw + ox + c]`。
             // 后者每读一个像素一次边界检查（一块 128 次、一个宏块 768 次），
@@ -1407,7 +1412,7 @@ impl PState<'_> {
             w.put(1, 1);
         } else {
             w.put(0, 1); // mb coded
-            write_inter_mb(w, cbp_i, mv, pred, &qb, self.rl_inter)?;
+            write_inter_mb(w, cbp_i, mv, pred, &self.qb, self.rl_inter)?;
         }
         let inter_bits = (w.bit_pos() - mark.bit_pos()) as u32;
 
@@ -1497,7 +1502,7 @@ impl PState<'_> {
                 self.mv[mby * self.mb_w + mbx] = (0, 0);
             } else {
                 self.mv[mby * self.mb_w + mbx] = mv;
-                reconstruct_inter(&mut self.cur, mbx, mby, &qb, cbp_i, &self.quant);
+                reconstruct_inter(&mut self.cur, mbx, mby, &self.qb, cbp_i, &self.quant);
             }
         }
         Ok(())
