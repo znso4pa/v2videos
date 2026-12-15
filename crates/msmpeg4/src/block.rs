@@ -18,6 +18,7 @@
 //! 用的上下文 `AcCtx`。容器（`RlTable`）与解码/编码逻辑在 `v2v-kernel::rl`。
 
 use crate::tables;
+use std::sync::OnceLock;
 use v2v_kernel::bitreader::BitReader;
 use crate::version::Version;
 use v2v_kernel::error::{Error, Result};
@@ -59,6 +60,18 @@ pub fn rl_table_for_standard(index: usize) -> Result<RlTable> {
     })
 }
 
+
+/// 编码端用的**缓存版**：`RlTable` 只取决于静态码表、与帧数据无关，建一次全局共享
+/// （解码端 `DecodeTables` 已有同款缓存，这里补上编码侧的）。
+pub(crate) fn rl_table_cached(index: usize) -> Result<&'static RlTable> {
+    static TABLES: [OnceLock<RlTable>; 6] = [const { OnceLock::new() }; 6];
+    if index >= TABLES.len() {
+        return Err(Error::Unsupported(format!("RL 表下标 {index}")));
+    }
+    Ok(TABLES[index].get_or_init(|| {
+        rl_table_for_standard(index).expect("静态 RL 表下标一定有效")
+    }))
+}
 
 /// 从 `i` 开始解一串系数，写入 `block`（已按扫描序展开到自然序由调用方做）。
 ///

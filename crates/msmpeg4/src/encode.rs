@@ -24,7 +24,7 @@
 //!   I 帧 `qscale` 会自动抬高来保证这一点（见 `pick_qscale`）。
 
 use v2v_kernel::bitwriter::BitWriter;
-use crate::block::rl_table_for_standard;
+use crate::block::rl_table_cached;
 use v2v_kernel::rl::RlTable;
 use v2v_kernel::error::{Error, Result};
 use v2v_kernel::fdct::{fdct, fdct_i};
@@ -186,8 +186,8 @@ impl Encoder {
         wtr.put(self.cfg.dc_table_index as u32, 1);
 
         // ---- 表 ----
-        let rl_luma = rl_table_for_standard(self.cfg.rl_table_index as usize)?;
-        let rl_chroma = rl_table_for_standard(3 + self.cfg.rl_chroma_table_index as usize)?;
+        let rl_luma = rl_table_cached(self.cfg.rl_table_index as usize)?;
+        let rl_chroma = rl_table_cached(3 + self.cfg.rl_chroma_table_index as usize)?;
         let dc_vlc = &tables::DC[self.cfg.dc_table_index as usize][0];
         let dc_vlc_c = &tables::DC[self.cfg.dc_table_index as usize][1];
         let mb_intra_vlc = &tables::MB_INTRA;
@@ -262,8 +262,8 @@ impl Encoder {
                     &mut self.dc_cr,
                     dc_vlc,
                     dc_vlc_c,
-                    &rl_luma,
-                    &rl_chroma,
+                    rl_luma,
+                    rl_chroma,
                     &qb,
                     mbx,
                     mby,
@@ -382,11 +382,11 @@ impl Encoder {
         let y_dc_scale = tables::OLD_Y_DC_SCALE[q_target as usize] as i32;
         let c_dc_scale = tables::C_DC_SCALE[q_target as usize] as i32;
 
-        let rl_inter = rl_table_for_standard(3 + self.cfg.rl_table_index as usize)?;
+        let rl_inter = rl_table_cached(3 + self.cfg.rl_table_index as usize)?;
         // P 帧里的帧内宏块：亮度用帧内表（下标即 `rl_table_index`），色度用
         // `3 + rl_table_index`（P 帧头只写一个下标，解码端 `rl_chroma_table_index`
         // 直接抄它 —— 见 `msmpeg4dec.c` 的 P 分支）。
-        let rl_intra_luma = rl_table_for_standard(self.cfg.rl_table_index as usize)?;
+        let rl_intra_luma = rl_table_cached(self.cfg.rl_table_index as usize)?;
         let mb_non_intra_vlc = &tables::MB_NON_INTRA;
         let dc_vlc = &tables::DC[self.cfg.dc_table_index as usize][0];
         let dc_vlc_c = &tables::DC[self.cfg.dc_table_index as usize][1];
@@ -533,7 +533,7 @@ impl Encoder {
                 wtr.put(code, len);
                 mv_tab.write(&mut wtr, mv.0 - pred.0, mv.1 - pred.1)?;
                 for n in 0..6usize {
-                    write_ac(&mut wtr, &rl_inter, &qb[n], false, 1);
+                    write_ac(&mut wtr, rl_inter, &qb[n], false, 1);
                 }
                 let inter_len = wtr.bit_pos() - inter_base;
 
@@ -593,8 +593,8 @@ impl Encoder {
                         &mut self.dc_cr,
                         dc_vlc,
                         dc_vlc_c,
-                        &rl_intra_luma,
-                        &rl_inter,
+                        rl_intra_luma,
+                        rl_inter,
                         &qb_intra,
                         mbx,
                         mby,
