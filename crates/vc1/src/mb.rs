@@ -1072,12 +1072,14 @@ impl Ctx<'_, '_> {
             }
             // 反量化
             for k in 1..64usize {
-                if block[k] != 0 {
-                    block[k] = (block[k] as i32 * ac_scale) as i16;
+                let mut v = block[k];
+                if v != 0 {
+                    v = (v as i32 * ac_scale) as i16;
                     if !pquantizer {
-                        let add = if block[k] < 0 { -pq } else { pq };
-                        block[k] = (block[k] as i32 + add) as i16;
+                        let add = if v < 0 { -pq } else { pq };
+                        v = (v as i32 + add) as i16;
                     }
+                    block[k] = v;
                 }
             }
         } else {
@@ -1238,12 +1240,14 @@ impl Ctx<'_, '_> {
                 }
             }
             for k in 1..64usize {
-                if block[k] != 0 {
-                    block[k] = (block[k] as i32 * ac_scale) as i16;
+                let mut v = block[k];
+                if v != 0 {
+                    v = (v as i32 * ac_scale) as i16;
                     if !pquantizer {
-                        let add = if block[k] < 0 { -quant } else { quant };
-                        block[k] = (block[k] as i32 + add) as i16;
+                        let add = if v < 0 { -quant } else { quant };
+                        v = (v as i32 + add) as i16;
                     }
+                    block[k] = v;
                 }
             }
         } else {
@@ -1382,11 +1386,12 @@ impl Ctx<'_, '_> {
                     }
                     let idx = zz[i as usize] as usize;
                     i += 1;
-                    block[idx] = (value * scale) as i16;
+                    let mut v = (value * scale) as i16;
                     if !pquantizer {
-                        let add = if block[idx] < 0 { -quant } else { quant };
-                        block[idx] = (block[idx] as i32 + add) as i16;
+                        let add = if v < 0 { -quant } else { quant };
+                        v = (v as i32 + add) as i16;
                     }
+                    block[idx] = v;
                 }
                 let dst = self.plane_mut(plane);
                 if i == 1 {
@@ -1420,13 +1425,14 @@ impl Ctx<'_, '_> {
                         if i > 15 {
                             break;
                         }
-                        let idx = zz[i as usize] as usize;
+                        let idx = zz[i as usize] as usize + off;
                         i += 1;
-                        block[idx + off] = (value * scale) as i16;
+                        let mut v = (value * scale) as i16;
                         if !pquantizer {
-                            let add = if block[idx + off] < 0 { -quant } else { quant };
-                            block[idx + off] = (block[idx + off] as i32 + add) as i16;
+                            let add = if v < 0 { -quant } else { quant };
+                            v = (v as i32 + add) as i16;
                         }
+                        block[idx] = v;
                     }
                     if !(subblkpat & (1 << (3 - j)) != 0) {
                         let dst = self.plane_mut(plane);
@@ -1465,11 +1471,12 @@ impl Ctx<'_, '_> {
                         }
                         let idx = zz[i as usize] as usize + off;
                         i += 1;
-                        block[idx] = (value * scale) as i16;
+                        let mut v = (value * scale) as i16;
                         if !pquantizer {
-                            let add = if block[idx] < 0 { -quant } else { quant };
-                            block[idx] = (block[idx] as i32 + add) as i16;
+                            let add = if v < 0 { -quant } else { quant };
+                            v = (v as i32 + add) as i16;
                         }
+                        block[idx] = v;
                     }
                     if !(subblkpat & (1 << (1 - j)) != 0) {
                         let dst = self.plane_mut(plane);
@@ -1509,11 +1516,12 @@ impl Ctx<'_, '_> {
                         }
                         let idx = zz[i as usize] as usize + off;
                         i += 1;
-                        block[idx] = (value * scale) as i16;
+                        let mut v = (value * scale) as i16;
                         if !pquantizer {
-                            let add = if block[idx] < 0 { -quant } else { quant };
-                            block[idx] = (block[idx] as i32 + add) as i16;
+                            let add = if v < 0 { -quant } else { quant };
+                            v = (v as i32 + add) as i16;
                         }
+                        block[idx] = v;
                     }
                     if !(subblkpat & (1 << (1 - j)) != 0) {
                         let dst = self.plane_mut(plane);
