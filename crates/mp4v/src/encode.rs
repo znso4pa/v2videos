@@ -1406,48 +1406,56 @@ impl PState<'_> {
         let mut cbp_i = 0usize;
         for (n, slot) in self.qb.iter_mut().enumerate() {
             let mut nonzero;
-            let mut any = 0i32;
             // ⚠️ **按行取切片再逐元素读**，不要写成 `plane[(oy+r)*pw + ox + c]`。
             // 后者每读一个像素一次边界检查（一块 128 次、一个宏块 768 次），
             // 而且 `pw` 是运行期值，LLVM 证不出「8 个下标都安全」。
             // 取一次 `&plane[at..at+8]` 只剩每行一次检查。
-            //
-            // 实测 **1.4%**（1080p 200 帧、`--threads 1`、user CPU，两个独立会话共
-            // 10 轮配对，**10/10 全正**，中位数 1.44%；产物逐字节相同）。
-            // 别指望更多 —— 残差这一圈在整条编码链里只占 2~3%，
-            // 真正的大头是帧内候选（22%）与运动估计（9.4%），归因见 README。
+            let mut differ = 0u8;
             if n < 4 {
                 let ox = mbx * 16 + (n & 1) * 8;
                 let oy = mby * 16 + (n >> 1) * 8;
+                for r in 0..8usize {
+                    let at = (oy + r) * self.pw + ox;
+                    let s = &self.sy[at..at + 8];
+                    let c = &self.cur.y[at..at + 8];
+                    for (&a, &b) in s.iter().zip(c) {
+                        differ |= a ^ b;
+                    }
+                }
+                if differ == 0 {
+                    continue;
+                }
                 for (r, out) in res.chunks_exact_mut(8).enumerate() {
                     let at = (oy + r) * self.pw + ox;
                     let s = &self.sy[at..at + 8];
                     let c = &self.cur.y[at..at + 8];
                     for (o, (&a, &b)) in out.iter_mut().zip(s.iter().zip(c)) {
-                        let d = a as i32 - b as i32;
-                        *o = d;
-                        any |= d;
+                        *o = a as i32 - b as i32;
                     }
                 }
             } else {
                 let cw = self.pw / 2;
                 let plane = if n == 4 { self.su } else { self.sv };
                 let cur_plane = if n == 4 { &self.cur.u } else { &self.cur.v };
+                for r in 0..8usize {
+                    let at = (mby * 8 + r) * cw + mbx * 8;
+                    let s = &plane[at..at + 8];
+                    let c = &cur_plane[at..at + 8];
+                    for (&a, &b) in s.iter().zip(c) {
+                        differ |= a ^ b;
+                    }
+                }
+                if differ == 0 {
+                    continue;
+                }
                 for (r, out) in res.chunks_exact_mut(8).enumerate() {
                     let at = (mby * 8 + r) * cw + mbx * 8;
                     let s = &plane[at..at + 8];
                     let c = &cur_plane[at..at + 8];
                     for (o, (&a, &b)) in out.iter_mut().zip(s.iter().zip(c)) {
-                        let d = a as i32 - b as i32;
-                        *o = d;
-                        any |= d;
+                        *o = a as i32 - b as i32;
                     }
                 }
-            }
-            if any == 0 {
-                // 残差全 0：DCT 与量化都只会得到全 0，直接填零跳过两趟。
-                slot.fill(0);
-                continue;
             }
             fdct_i(res, 8, coef);
             // 走**特化到帧间**的那一份：`intra` 在这里恒为 false，交给 `quantize`
