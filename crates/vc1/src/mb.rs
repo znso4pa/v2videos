@@ -15,7 +15,7 @@
 //! 3. **AC 预测的「左 / 上」是内存布局里的行 / 列**：`res_fasttx` 下
 //!    `left_blk_sh = 0`、`top_blk_sh = 3`（转置布局），别按名字想当然。
 
-use v2v_kernel::{Error, Result, Vlc};
+use v2v_kernel::{BitReader, Error, Result, Vlc};
 
 use crate::decoder::Ctx;
 use crate::idct;
@@ -129,6 +129,132 @@ fn dc_rescale(v: i32, q2: i32, dqscale_index: i32) -> i32 {
         .wrapping_mul(tables::DQSCALE[dqscale_index as usize])
         .wrapping_add(0x20000);
     (prod as i32) >> 18
+}
+
+/// `vc1_decode_ac_coeff()`：解一个 AC 系数（`(last, run, level)`）。
+///
+/// 热路径（非 escape）内联进来：每个块都要调用几十次，参数里的 VLC / 派生表
+/// 由调用方按块提前取好，省掉逐系数一次 `OnceLock` + 表头下标与边界检查。
+/// escape 分支很少走，单独冷函数，避免把热路径撑大而阻止内联。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn decode_ac_coeff(
+    r: &mut BitReader<'_>,
+    vlc: &Vlc,
+    codingset: usize,
+    last_sym: usize,
+    idx_dec: &[[u32; 2]; 185],
+    last_decode: usize,
+    esc3_level_length: &mut u32,
+    esc3_run_length: &mut u32,
+    esc59: bool,
+) -> Result<(bool, u32, i32)> {
+    let index = vlc.decode(r)?;
+    if index != last_sym {
+        let e = idx_dec[index];
+        let run = e[0];
+        let level = e[1] as i32;
+        let last = index >= last_decode;
+        let sign = r.bit()?;
+        return Ok((last, run, (level ^ -(sign as i32)) + sign as i32));
+    }
+    decode_ac_coeff_escape(
+        r,
+        vlc,
+        codingset,
+        last_sym,
+        idx_dec,
+        last_decode,
+        esc3_level_length,
+        esc3_run_length,
+        esc59,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_ac_coeff_escape(
+    r: &mut BitReader<'_>,
+    vlc: &Vlc,
+    codingset: usize,
+    last_sym: usize,
+    idx_dec: &[[u32; 2]; 185],
+    last_decode: usize,
+    esc3_level_length: &mut u32,
+    esc3_run_length: &mut u32,
+    esc59: bool,
+) -> Result<(bool, u32, i32)> {
+    let escape = decode210(r)?;
+    let (run, level, last, sign);
+    if escape != 2 {
+        let index = vlc.decode(r)?;
+        if index >= last_sym {
+            return Err(Error::Bad("vc1: AC escape 的第二个下标越界".into()));
+        }
+        let e = idx_dec[index];
+        let mut r0 = e[0];
+        let mut l0 = e[1] as i32;
+        let lst = index >= last_decode;
+        if escape == 0 {
+            let d = if lst {
+                tables::AC_LAST_DELTA_LEVEL[codingset][r0 as usize]
+            } else {
+                tables::AC_DELTA_LEVEL[codingset][r0 as usize]
+            };
+            l0 += d as i32;
+        } else {
+            let d = if lst {
+                tables::AC_LAST_DELTA_RUN[codingset][l0 as usize]
+            } else {
+                tables::AC_DELTA_RUN[codingset][l0 as usize]
+            };
+            r0 += d as u32 + 1;
+        }
+        run = r0;
+        level = l0;
+        last = lst;
+        sign = r.bit()?;
+    } else {
+        last = r.bit()? != 0;
+        if *esc3_level_length == 0 {
+            if esc59 {
+                // 表 59
+                *esc3_level_length = r.u(3)?;
+                if *esc3_level_length == 0 {
+                    *esc3_level_length = r.u(2)? + 8;
+                }
+            } else {
+                // 表 60
+                *esc3_level_length = get_unary(r, 1, 6)? + 2;
+            }
+            *esc3_run_length = 3 + r.u(2)?;
+        }
+        run = r.u(*esc3_run_length)?;
+        sign = r.bit()?;
+        level = r.u(*esc3_level_length)? as i32;
+    }
+    Ok((last, run, (level ^ -(sign as i32)) + sign as i32))
+}
+
+fn decode210(r: &mut BitReader<'_>) -> Result<u32> {
+    if r.bit()? != 0 {
+        Ok(0)
+    } else {
+        Ok(2 - r.bit()?)
+    }
+}
+
+/// `get_unary(stop, len)`：读到 `stop` 或读满 `len` 位为止，返回**没读到 stop 的位数**。
+fn get_unary(r: &mut BitReader<'_>, stop: u32, len: u32) -> Result<u32> {
+    let mut i = 0;
+    while i < len {
+        if r.bit()? == stop {
+            break;
+        }
+        i += 1;
+    }
+    Ok(i)
 }
 
 impl Ctx<'_, '_> {
@@ -842,94 +968,12 @@ impl Ctx<'_, '_> {
 
     // ================= 块 =================
 
-    /// `vc1_decode_ac_coeff()`：解一个 AC 系数（`(last, run, level)`）。
-    fn decode_ac_coeff(&mut self, codingset: usize) -> Result<(bool, u32, i32)> {
-        let last_sym = tables::AC_SIZES[codingset] as usize - 1;
-        let index = vlc_ac(codingset).decode(&mut self.r)?;
-        let (run, level, last, sign);
-        if index != last_sym {
-            run = tables::AC_INDEX_DECODE[codingset][index][0];
-            level = tables::AC_INDEX_DECODE[codingset][index][1] as i32;
-            last = index >= tables::AC_LAST_DECODE[codingset] as usize;
-            sign = self.r.bit()?;
-        } else {
-            let escape = self.decode210()?;
-            if escape != 2 {
-                let index = vlc_ac(codingset).decode(&mut self.r)?;
-                if index >= last_sym {
-                    return Err(Error::Bad("vc1: AC escape 的第二个下标越界".into()));
-                }
-                let mut r0 = tables::AC_INDEX_DECODE[codingset][index][0];
-                let mut l0 = tables::AC_INDEX_DECODE[codingset][index][1] as i32;
-                let lst = index >= tables::AC_LAST_DECODE[codingset] as usize;
-                if escape == 0 {
-                    let d = if lst {
-                        tables::AC_LAST_DELTA_LEVEL[codingset][r0 as usize]
-                    } else {
-                        tables::AC_DELTA_LEVEL[codingset][r0 as usize]
-                    };
-                    l0 += d as i32;
-                } else {
-                    let d = if lst {
-                        tables::AC_LAST_DELTA_RUN[codingset][l0 as usize]
-                    } else {
-                        tables::AC_DELTA_RUN[codingset][l0 as usize]
-                    };
-                    r0 += d as u32 + 1;
-                }
-                run = r0;
-                level = l0;
-                last = lst;
-                sign = self.r.bit()?;
-            } else {
-                last = self.r.bit()? != 0;
-                if self.esc3_level_length == 0 {
-                    if self.hdr.pq < 8 || self.hdr.dquant.is_some() {
-                        // 表 59
-                        self.esc3_level_length = self.r.u(3)?;
-                        if self.esc3_level_length == 0 {
-                            self.esc3_level_length = self.r.u(2)? + 8;
-                        }
-                    } else {
-                        // 表 60
-                        self.esc3_level_length = self.get_unary(1, 6)? + 2;
-                    }
-                    self.esc3_run_length = 3 + self.r.u(2)?;
-                }
-                run = self.r.u(self.esc3_run_length)?;
-                sign = self.r.bit()?;
-                level = self.r.u(self.esc3_level_length)? as i32;
-            }
-        }
-        Ok((last, run, (level ^ -(sign as i32)) + sign as i32))
-    }
-
-    fn decode210(&mut self) -> Result<u32> {
-        if self.r.bit()? != 0 {
-            Ok(0)
-        } else {
-            Ok(2 - self.r.bit()?)
-        }
-    }
-
     fn decode012(&mut self) -> Result<u32> {
         if self.r.bit()? == 0 {
             Ok(0)
         } else {
             Ok(self.r.bit()? + 1)
         }
-    }
-
-    /// `get_unary(stop, len)`：读到 `stop` 或读满 `len` 位为止，返回**没读到 stop 的位数**。
-    fn get_unary(&mut self, stop: u32, len: u32) -> Result<u32> {
-        let mut i = 0;
-        while i < len {
-            if self.r.bit()? == stop {
-                break;
-            }
-            i += 1;
-        }
-        Ok(i)
     }
 
     /// I 帧的帧内块（`vc1_decode_i_block()`）：DC 走 `vc1_i_pred_dc`，AC 扫描表按 `ac_pred` 选。
@@ -982,9 +1026,24 @@ impl Ctx<'_, '_> {
             // ⚠️ 色度块走的是 `codingset2`（上游 `(k < 4) ? codingset : codingset2`）——
             // 两套码表在有些帧里恰好解出同一串符号，所以这条错了会「大部分时候看着对」。
             let cs = if n < 4 { self.codingset } else { self.codingset2 };
+            let vlc = vlc_ac(cs);
+            let last_sym = tables::AC_SIZES[cs] as usize - 1;
+            let idx_dec = &tables::AC_INDEX_DECODE[cs];
+            let last_decode = tables::AC_LAST_DECODE[cs] as usize;
+            let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
             let mut last = false;
             while !last {
-                let (l, skip, value) = self.decode_ac_coeff(cs)?;
+                let (l, skip, value) = decode_ac_coeff(
+                    &mut self.r,
+                    vlc,
+                    cs,
+                    last_sym,
+                    idx_dec,
+                    last_decode,
+                    &mut self.esc3_level_length,
+                    &mut self.esc3_run_length,
+                    esc59,
+                )?;
                 last = l;
                 i += skip as i32;
                 if i > 63 {
@@ -1117,10 +1176,25 @@ impl Ctx<'_, '_> {
         if coded {
             let zz = &self.scans.zz_8x8[0];
             let cs = if n < 4 { self.codingset } else { self.codingset2 };
+            let vlc = vlc_ac(cs);
+            let last_sym = tables::AC_SIZES[cs] as usize - 1;
+            let idx_dec = &tables::AC_INDEX_DECODE[cs];
+            let last_decode = tables::AC_LAST_DECODE[cs] as usize;
+            let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
             let mut i = 1i32;
             let mut last = false;
             while !last {
-                let (l, skip, value) = self.decode_ac_coeff(cs)?;
+                let (l, skip, value) = decode_ac_coeff(
+                    &mut self.r,
+                    vlc,
+                    cs,
+                    last_sym,
+                    idx_dec,
+                    last_decode,
+                    &mut self.esc3_level_length,
+                    &mut self.esc3_run_length,
+                    esc59,
+                )?;
                 last = l;
                 i += skip as i32;
                 if i > 63 {
@@ -1276,20 +1350,37 @@ impl Ctx<'_, '_> {
         let (plane, px, py) = self.block_origin(mbx, mby, n);
         let stride = self.plane_stride(plane);
         let pat;
+        let cs = self.codingset2;
+        let vlc = vlc_ac(cs);
+        let last_sym = tables::AC_SIZES[cs] as usize - 1;
+        let idx_dec = &tables::AC_INDEX_DECODE[cs];
+        let last_decode = tables::AC_LAST_DECODE[cs] as usize;
+        let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
 
         match ttblk {
             t if t == tables::TT_8X8 as u32 => {
                 pat = 0xF;
+                let zz = &self.scans.zz_8x8[0];
                 let mut i = 0i32;
                 let mut last = false;
                 while !last {
-                    let (l, skip, value) = self.decode_ac_coeff(self.codingset2)?;
+                    let (l, skip, value) = decode_ac_coeff(
+                        &mut self.r,
+                        vlc,
+                        cs,
+                        last_sym,
+                        idx_dec,
+                        last_decode,
+                        &mut self.esc3_level_length,
+                        &mut self.esc3_run_length,
+                        esc59,
+                    )?;
                     last = l;
                     i += skip as i32;
                     if i > 63 {
                         break;
                     }
-                    let idx = self.scans.zz_8x8[0][i as usize] as usize;
+                    let idx = zz[i as usize] as usize;
                     i += 1;
                     block[idx] = (value * scale) as i16;
                     if !pquantizer {
@@ -1307,18 +1398,29 @@ impl Ctx<'_, '_> {
             }
             t if t == tables::TT_4X4 as u32 => {
                 pat = !subblkpat & 0xF;
+                let zz = &self.scans.zz_4x4;
                 for j in 0..4usize {
                     let mut last = subblkpat & (1 << (3 - j)) != 0;
                     let mut i = 0i32;
                     let off = (j & 1) * 4 + (j & 2) * 16;
                     while !last {
-                        let (l, skip, value) = self.decode_ac_coeff(self.codingset2)?;
+                        let (l, skip, value) = decode_ac_coeff(
+                            &mut self.r,
+                            vlc,
+                            cs,
+                            last_sym,
+                            idx_dec,
+                            last_decode,
+                            &mut self.esc3_level_length,
+                            &mut self.esc3_run_length,
+                            esc59,
+                        )?;
                         last = l;
                         i += skip as i32;
                         if i > 15 {
                             break;
                         }
-                        let idx = self.scans.zz_4x4[i as usize] as usize;
+                        let idx = zz[i as usize] as usize;
                         i += 1;
                         block[idx + off] = (value * scale) as i16;
                         if !pquantizer {
@@ -1339,18 +1441,29 @@ impl Ctx<'_, '_> {
             }
             t if t == tables::TT_8X4 as u32 => {
                 pat = !((subblkpat & 2) * 6 + (subblkpat & 1) * 3) & 0xF;
+                let zz = &self.scans.zz_8x4;
                 for j in 0..2usize {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
                     let mut i = 0i32;
                     let off = j * 32;
                     while !last {
-                        let (l, skip, value) = self.decode_ac_coeff(self.codingset2)?;
+                        let (l, skip, value) = decode_ac_coeff(
+                            &mut self.r,
+                            vlc,
+                            cs,
+                            last_sym,
+                            idx_dec,
+                            last_decode,
+                            &mut self.esc3_level_length,
+                            &mut self.esc3_run_length,
+                            esc59,
+                        )?;
                         last = l;
                         i += skip as i32;
                         if i > 31 {
                             break;
                         }
-                        let idx = self.scans.zz_8x4[i as usize] as usize + off;
+                        let idx = zz[i as usize] as usize + off;
                         i += 1;
                         block[idx] = (value * scale) as i16;
                         if !pquantizer {
@@ -1372,18 +1485,29 @@ impl Ctx<'_, '_> {
             _ => {
                 // TT_4X8
                 pat = !(subblkpat * 5) & 0xF;
+                let zz = &self.scans.zz_4x8;
                 for j in 0..2usize {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
                     let mut i = 0i32;
                     let off = j * 4;
                     while !last {
-                        let (l, skip, value) = self.decode_ac_coeff(self.codingset2)?;
+                        let (l, skip, value) = decode_ac_coeff(
+                            &mut self.r,
+                            vlc,
+                            cs,
+                            last_sym,
+                            idx_dec,
+                            last_decode,
+                            &mut self.esc3_level_length,
+                            &mut self.esc3_run_length,
+                            esc59,
+                        )?;
                         last = l;
                         i += skip as i32;
                         if i > 31 {
                             break;
                         }
-                        let idx = self.scans.zz_4x8[i as usize] as usize + off;
+                        let idx = zz[i as usize] as usize + off;
                         i += 1;
                         block[idx] = (value * scale) as i16;
                         if !pquantizer {
