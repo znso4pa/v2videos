@@ -1123,17 +1123,14 @@ impl Ctx<'_, '_> {
                     ac[base + 8 + k] = block[k * 8]; // top_blk_sh = 3
                 }
             }
-            // 反量化
+            // 反量化（无分支，便于向量化）
+            let q = if pquantizer { 0 } else { pq };
             for k in 1..64usize {
-                let mut v = block[k];
-                if v != 0 {
-                    v = (v as i32 * ac_scale) as i16;
-                    if !pquantizer {
-                        let add = if v < 0 { -pq } else { pq };
-                        v = (v as i32 + add) as i16;
-                    }
-                    block[k] = v;
-                }
+                let raw = block[k];
+                let v = (i32::from(raw) * ac_scale) as i16;
+                let nz = (raw != 0) as i32;
+                let add = if v < 0 { -q } else { q };
+                block[k] = (i32::from(v) + add * nz) as i16;
             }
         } else {
             let ac = self.ac_plane(n);
@@ -1304,16 +1301,13 @@ impl Ctx<'_, '_> {
                     ac[base + 8 + k] = block[k * 8];
                 }
             }
+            let q = if pquantizer { 0 } else { quant };
             for k in 1..64usize {
-                let mut v = block[k];
-                if v != 0 {
-                    v = (v as i32 * ac_scale) as i16;
-                    if !pquantizer {
-                        let add = if v < 0 { -quant } else { quant };
-                        v = (v as i32 + add) as i16;
-                    }
-                    block[k] = v;
-                }
+                let raw = block[k];
+                let v = (i32::from(raw) * ac_scale) as i16;
+                let nz = (raw != 0) as i32;
+                let add = if v < 0 { -q } else { q };
+                block[k] = (i32::from(v) + add * nz) as i16;
             }
         } else {
             let ac = self.ac_plane(n);
