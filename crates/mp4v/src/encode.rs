@@ -902,25 +902,30 @@ fn plan_intra(
         write_dc(&mut plain, plan.dc_diff[n], n < 4)?;
         nz_plain[n] = write_ac::<SCAN_ZIGZAG, true, false, _>(&mut plain, rl_intra, &plan.blocks[n])?;
         if use_ac_pred {
-            // 预测后只差首行/首列 14 个值：就地改、数完再加回来，省掉每块 256B 拷贝。
-            apply_ac_pred(&mut plan.blocks[n], &nb, d);
             write_dc(&mut with_pred, plan.dc_diff[n], n < 4)?;
-            nz_pred[n] = if d == 0 {
-                write_ac::<SCAN_V, true, false, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
+            if !nz_plain[n] && nb.iter().all(|&v| v == 0) {
+                // 原块 AC 全 0、邻居边也全 0 ⇒ 预测后仍是全 0，位数不变。
+                nz_pred[n] = false;
             } else {
-                write_ac::<SCAN_H, true, false, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
-            };
-            if d == 0 {
-                for i in 1..8 {
-                    plan.blocks[n][i * 8] += i32::from(nb[i]);
+                // 预测后只差首行/首列 14 个值：就地改、数完再加回来，省掉每块 256B 拷贝。
+                apply_ac_pred(&mut plan.blocks[n], &nb, d);
+                nz_pred[n] = if d == 0 {
+                    write_ac::<SCAN_V, true, false, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
+                } else {
+                    write_ac::<SCAN_H, true, false, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
+                };
+                if d == 0 {
+                    for i in 1..8 {
+                        plan.blocks[n][i * 8] += i32::from(nb[i]);
+                    }
+                } else {
+                    for i in 1..8 {
+                        plan.blocks[n][i] += i32::from(nb[8 + i]);
+                    }
                 }
-            } else {
-                for i in 1..8 {
-                    plan.blocks[n][i] += i32::from(nb[8 + i]);
-                }
+                plan.nb[n] = nb;
+                plan.dirs[n] = d as u8;
             }
-            plan.nb[n] = nb;
-            plan.dirs[n] = d as u8;
         }
 
         // ---- 5. 早退：两条变体都已经数到 `limit` ----
