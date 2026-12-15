@@ -477,17 +477,22 @@ pub fn chroma_mc8_strided(
 ) {
     unsafe {
         use std::arch::aarch64::*;
+        let va = vdup_n_u8(a as u8);
+        let vb = vdup_n_u8(b as u8);
+        let vc = vdup_n_u8(c as u8);
+        let vd = vdup_n_u8(d as u8);
+        let vbias = vdupq_n_u16(bias as u16);
         for j in 0..8usize {
             let o = base + j * bstride;
             let p0 = vld1_u8(src.as_ptr().add(o));
             let p1 = vld1_u8(src.as_ptr().add(o + 1));
             let p2 = vld1_u8(src.as_ptr().add(o + bstride));
             let p3 = vld1_u8(src.as_ptr().add(o + bstride + 1));
-            let mut acc = vmull_u8(p0, vdup_n_u8(a as u8));
-            acc = vmlal_u8(acc, p1, vdup_n_u8(b as u8));
-            acc = vmlal_u8(acc, p2, vdup_n_u8(c as u8));
-            acc = vmlal_u8(acc, p3, vdup_n_u8(d as u8));
-            acc = vaddq_u16(acc, vdupq_n_u16(bias as u16));
+            let mut acc = vmull_u8(p0, va);
+            acc = vmlal_u8(acc, p1, vb);
+            acc = vmlal_u8(acc, p2, vc);
+            acc = vmlal_u8(acc, p3, vd);
+            acc = vaddq_u16(acc, vbias);
             let out = vshrn_n_u16(acc, 6);
             vst1_u8(dst.as_mut_ptr().add((dy + j) * dstride + dx), out);
         }
