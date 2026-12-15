@@ -290,13 +290,8 @@ pub fn put_signed_pixels_clamped(
         let row = &mut dst[off..off + 8];
         let src = &block[r * 8..r * 8 + 8];
         for (d, &v) in row.iter_mut().zip(src.iter()) {
-            *d = if v < -128 {
-                0
-            } else if v > 127 {
-                255
-            } else {
-                (v + 128) as u8
-            };
+            // `v < -128 → 0` / `v > 127 → 255` / 其余 `v+128` 就是「夹到 [-128,127] 再加 128」。
+            *d = (v.clamp(-128, 127) + 128) as u8;
         }
     }
 }
