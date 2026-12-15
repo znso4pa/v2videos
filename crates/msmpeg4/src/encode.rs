@@ -1082,7 +1082,7 @@ fn motion_estimate(
     for dy in -1..=1i32 {
         for dx in -1..=1i32 {
             let cand = clamp2((base.0 + dx, base.1 + dy));
-            if cand == best {
+            if cand == best || cand == base {
                 continue;
             }
             let s = sad_of(cand, best_sad);
