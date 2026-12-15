@@ -984,8 +984,12 @@ fn write_inter_mb<S: Sink>(
     write_cbpy(w, (cbp >> 2) ^ 0xF)?;
     write_motion(w, mv.0 - pred.0)?;
     write_motion(w, mv.1 - pred.1)?;
-    for b in blocks {
-        write_ac(w, rl_inter, b, &ZIGZAG, false)?;
+    // cbp 已经逐块说明「有没有非零系数」——没置位的块整块全零，写不出任何东西，
+    // 不用再扫一遍 64 个位置。
+    for (n, b) in blocks.iter().enumerate() {
+        if cbp & (1 << (5 - n)) != 0 {
+            write_ac(w, rl_inter, b, &ZIGZAG, false)?;
+        }
     }
     Ok(())
 }
@@ -1488,7 +1492,7 @@ impl PState<'_> {
                 self.mv[mby * self.mb_w + mbx] = (0, 0);
             } else {
                 self.mv[mby * self.mb_w + mbx] = mv;
-                reconstruct_inter(&mut self.cur, mbx, mby, &qb, &self.quant);
+                reconstruct_inter(&mut self.cur, mbx, mby, &qb, cbp_i, &self.quant);
             }
         }
         Ok(())
@@ -1789,9 +1793,13 @@ fn reconstruct_inter(
     mbx: usize,
     mby: usize,
     blocks: &[[i32; 64]; 6],
+    cbp: usize,
     quant: &Quant,
 ) {
     for n in 0..6 {
+        if cbp & (1 << (5 - n)) == 0 {
+            continue;
+        }
         let mut rb = [0i16; 64];
         for (k, slot) in rb.iter_mut().enumerate() {
             *slot = quant.dequant(k, blocks[n][k], false) as i16;
