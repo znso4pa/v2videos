@@ -426,6 +426,9 @@ impl Encoder {
         wtr.put(self.cfg.mv_table_index as u32, 1);
 
         let mut intra_count = 0usize;
+        // 帧内试编的 scratch 写入器：按宏块复用（`rewind` 清空），省掉每宏块一次分配。
+        let mut w_i = BitWriter::new();
+        let w_i_empty = w_i.mark();
         // level 截断追踪：`clamped` = 本次尝试里任何量化后的 level 被夹到 ±127；
         // `max_coef` = 走量化器的系数最大幅值 —— 重编时按 `pick_qscale` 的公式
         // 用它直接跳到够用的 qscale。
@@ -515,22 +518,29 @@ impl Encoder {
                     continue;
                 }
 
-                // ---- 帧间路径的位流（临时写入器，赢了才接进正式位流）----
-                let mut w_p = BitWriter::new();
+                // ---- 帧间路径的位流：直接写进正式位流（先记回退点）----
+                //
+                // 帧间是绝大多数宏块的赢家，所以不再写进临时缓冲再 `append` 一遍；
+                // 帧间若输给帧内，回退到这个点再接上 `w_i`。
+                if self.cfg.use_skip_mb_code {
+                    wtr.put(0, 1); // mb coded
+                }
+                let mark = wtr.mark();
+                let inter_base = mark.bit_pos();
                 let &[code, len] = mb_non_intra_vlc
                     .get((cbp + 64) as usize)
                     .ok_or(Error::Bad("CBP 超出帧间 MB 类型表"))?;
-                w_p.put(code, len);
-                mv_tab.write(&mut w_p, mv.0 - pred.0, mv.1 - pred.1)?;
+                wtr.put(code, len);
+                mv_tab.write(&mut wtr, mv.0 - pred.0, mv.1 - pred.1)?;
                 for n in 0..6usize {
-                    write_ac(&mut w_p, &rl_inter, &qb[n], false, 1);
+                    write_ac(&mut wtr, &rl_inter, &qb[n], false, 1);
                 }
+                let inter_len = wtr.bit_pos() - inter_base;
 
                 // ---- 帧内路径：原始像素（不是残差）→ fdct → 量化 ----
                 let mut use_intra = false;
-                let mut w_i = BitWriter::new();
                 let mut qb_intra = [[0i32; 64]; 6];
-                if w_p.bit_pos() > intra_floor {
+                if inter_len > intra_floor {
                     let mut cbp_intra = 0u32;
                     for n in 0..6usize {
                         let luma = n < 4;
@@ -570,6 +580,7 @@ impl Encoder {
                         mbx,
                         mby,
                     );
+                    w_i.rewind(w_i_empty);
                     let &[code, len] = mb_non_intra_vlc
                         .get(cbp_intra as usize)
                         .ok_or(Error::Bad("CBP 超出 MB 类型表（帧内）"))?;
@@ -591,7 +602,7 @@ impl Encoder {
                         y_dc_scale,
                         c_dc_scale,
                     )?;
-                    use_intra = w_i.bit_pos() < w_p.bit_pos();
+                    use_intra = w_i.bit_pos() < inter_len;
                     if !use_intra {
                         snap.restore(
                             &mut self.dc_luma,
@@ -601,13 +612,11 @@ impl Encoder {
                     }
                 }
 
-                // ---- 写正式位流：skip 位两条路径一样，后面整段接赢的那条 ----
-                if self.cfg.use_skip_mb_code {
-                    wtr.put(0, 1); // mb coded
-                }
+                // ---- 位流：帧间已经在里面；帧内赢了才回退并接上试编的结果 ----
                 if use_intra {
                     // DC 网格的更新在 scratch 里已经发生 —— 帧内赢了，保留它。
                     intra_count += 1;
+                    wtr.rewind(mark);
                     wtr.append(&w_i);
                     // 重建：帧内 = 反量化后 idct_put **覆盖**
                     for n in 0..6usize {
@@ -621,7 +630,7 @@ impl Encoder {
                         idct_put(&mut rb, plane, stride);
                     }
                 } else {
-                    wtr.append(&w_p);
+                    // 帧间位流已经在 `wtr` 里，不用再搬一遍。
                     // 帧间才写 MV 网格；帧内宏块留着 (0,0)（与解码端一致）。
                     let g = self.mv_grid.idx(mbx, mby);
                     self.mv_grid.data[g] = mv;
