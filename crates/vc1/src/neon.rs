@@ -49,100 +49,24 @@ fn bias_shift(mode: u32, r: i32) -> (i32, i32) {
     }
 }
 
-/// 把 `u8x8` 零扩展成 `(i32x4 低, i32x4 高)`。
+/// 4 抽头 i16 乘加：`acc = Σ c_k · x_k`（8 通道 i16；四抽头之和不会溢出 i16，见调用点）。
 ///
 /// # Safety
 /// 调用方保证 NEON 可用（aarch64）。
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn widen_u8(
-    x: std::arch::aarch64::uint8x8_t,
-) -> (
-    std::arch::aarch64::int32x4_t,
-    std::arch::aarch64::int32x4_t,
-) {
+unsafe fn mac4_i16(
+    t: std::arch::aarch64::int16x8_t,
+    u: std::arch::aarch64::int16x8_t,
+    v: std::arch::aarch64::int16x8_t,
+    w: std::arch::aarch64::int16x8_t,
+    c: (std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t),
+) -> std::arch::aarch64::int16x8_t {
     use std::arch::aarch64::*;
-    let u16x8 = vmovl_u8(x);
-    (
-        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(u16x8))),
-        vreinterpretq_s32_u32(vmovl_high_u16(u16x8)),
-    )
-}
-
-/// 把 `i16x8` 符号扩展成 `(i32x4 低, i32x4 高)`。
-///
-/// # Safety
-/// 调用方保证 NEON 可用（aarch64）。
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn widen_i16(
-    x: std::arch::aarch64::int16x8_t,
-) -> (
-    std::arch::aarch64::int32x4_t,
-    std::arch::aarch64::int32x4_t,
-) {
-    use std::arch::aarch64::*;
-    (vmovl_s16(vget_low_s16(x)), vmovl_high_s16(x))
-}
-
-/// 4 抽头乘加：`acc = Σ c_k · x_k`（i32 域，两个 4 通道组）。
-///
-/// # Safety
-/// 调用方保证 NEON 可用（aarch64）。
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn mac4(
-    t: (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t),
-    u: (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t),
-    v: (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t),
-    w: (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t),
-    c0: i32,
-    c1: i32,
-    c2: i32,
-    c3: i32,
-) -> (
-    std::arch::aarch64::int32x4_t,
-    std::arch::aarch64::int32x4_t,
-) {
-    use std::arch::aarch64::*;
-    let mul = |x: (int32x4_t, int32x4_t), k: i32| -> (int32x4_t, int32x4_t) {
-        let k4 = vdupq_n_s32(k);
-        (vmulq_s32(x.0, k4), vmulq_s32(x.1, k4))
-    };
-    let a = mul(t, c0);
-    let b = mul(u, c1);
-    let c = mul(v, c2);
-    let d = mul(w, c3);
-    let add =
-        |p: (int32x4_t, int32x4_t), q: (int32x4_t, int32x4_t)| -> (int32x4_t, int32x4_t) {
-            (vaddq_s32(p.0, q.0), vaddq_s32(p.1, q.1))
-        };
-    add(add(a, b), add(c, d))
-}
-
-/// 右移 + 夹取 + 窄化：`((x + bias) >> shift).clamp(0, 255)` → `u8x8`。
-///
-/// # Safety
-/// 调用方保证 NEON 可用（aarch64）。
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn shift_clamp_narrow(
-    lo: std::arch::aarch64::int32x4_t,
-    hi: std::arch::aarch64::int32x4_t,
-    bias: i32,
-    shift: i32,
-) -> std::arch::aarch64::uint8x8_t {
-    use std::arch::aarch64::*;
-    let b4 = vdupq_n_s32(bias);
-    // 运行时移位：vshlq 的负数 = 右移。
-    let sh = vdupq_n_s32(-shift);
-    let l = vshlq_s32(vaddq_s32(lo, b4), sh);
-    let h = vshlq_s32(vaddq_s32(hi, b4), sh);
-    let zero = vdupq_n_s32(0);
-    let v255 = vdupq_n_s32(255);
-    let l = vminq_s32(vmaxq_s32(l, zero), v255);
-    let h = vminq_s32(vmaxq_s32(h, zero), v255);
-    vqmovun_s16(vcombine_s16(vqmovn_s32(l), vqmovn_s32(h)))
+    let acc = vmulq_s16(t, c.0);
+    let acc = vmlaq_s16(acc, u, c.1);
+    let acc = vmlaq_s16(acc, v, c.2);
+    vmlaq_s16(acc, w, c.3)
 }
 
 /// 合流两趟的**竖直趟**：`src` 4 行 × `n = w+3` 列 → i16 中间结果（**不夹取**）。
@@ -162,32 +86,33 @@ pub fn vertical_pass(
     let (c0, c1, c2, c3) = taps(vmode);
     unsafe {
         use std::arch::aarch64::*;
-        let r4 = vdupq_n_s32(r);
-        let sh = vdupq_n_s32(-shift);
+        let cv = (
+            vdupq_n_s16(c0 as i16),
+            vdupq_n_s16(c1 as i16),
+            vdupq_n_s16(c2 as i16),
+            vdupq_n_s16(c3 as i16),
+        );
+        let r8 = vdupq_n_s16(r as i16);
+        let sh = vdupq_n_s16(-shift as i16);
         if n >= 8 {
             // 最后一个向量与前面重叠（写到 `n-8..n`）：末尾 3 个像素不必再走标量尾。
+            // 四抽头之和（±18105 + r）在 i16 内，与标量 i32 逐位相同。
             let last = n - 8;
             let mut i = 0usize;
             loop {
-                let a = vld1_u8(src.as_ptr().add(row0 + i));
-                let b = vld1_u8(src.as_ptr().add(row0 + i + BUF_STRIDE));
-                let c = vld1_u8(src.as_ptr().add(row0 + i + 2 * BUF_STRIDE));
-                let d = vld1_u8(src.as_ptr().add(row0 + i + 3 * BUF_STRIDE));
-                let (lo, hi) = mac4(
-                    widen_u8(a),
-                    widen_u8(b),
-                    widen_u8(c),
-                    widen_u8(d),
-                    c0,
-                    c1,
-                    c2,
-                    c3,
-                );
-                let l = vshlq_s32(vaddq_s32(lo, r4), sh);
-                let h = vshlq_s32(vaddq_s32(hi, r4), sh);
-                // 标量是截断 `as i16`；|v| ≤ 16320 + r 远在 i16 域内，饱和窄化取同值。
-                let p = vcombine_s16(vqmovn_s32(l), vqmovn_s32(h));
-                vst1q_s16(tmp.as_mut_ptr().add(i), p);
+                let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(row0 + i))));
+                let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                    src.as_ptr().add(row0 + i + BUF_STRIDE),
+                )));
+                let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                    src.as_ptr().add(row0 + i + 2 * BUF_STRIDE),
+                )));
+                let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                    src.as_ptr().add(row0 + i + 3 * BUF_STRIDE),
+                )));
+                let acc = mac4_i16(a, b, c, d, cv);
+                let out = vshlq_s16(vaddq_s16(acc, r8), sh);
+                vst1q_s16(tmp.as_mut_ptr().add(i), out);
                 if i >= last {
                     break;
                 }
@@ -222,6 +147,12 @@ pub fn horizontal_pass(
     let (c0, c1, c2, c3) = taps(hmode);
     unsafe {
         use std::arch::aarch64::*;
+        let cv = (
+            vdup_n_s16(c0 as i16),
+            vdup_n_s16(c1 as i16),
+            vdup_n_s16(c2 as i16),
+            vdup_n_s16(c3 as i16),
+        );
         let r4 = vdupq_n_s32(r2);
         let zero = vdupq_n_s32(0);
         let v255 = vdupq_n_s32(255);
@@ -231,20 +162,36 @@ pub fn horizontal_pass(
             // 差了一列，A/B 测试当场抓住（0 vs 255）。
             // t ≥ 1，`t + i + k` 恒非负 —— 用下标而不是 offset（顺带免 unsafe）。
             let ld = |k: isize| vld1q_s16(tmp.as_ptr().add((t as isize + i as isize + k) as usize));
-            let (lo, hi) = mac4(
-                widen_i16(ld(-1)),
-                widen_i16(ld(0)),
-                widen_i16(ld(1)),
-                widen_i16(ld(2)),
-                c0,
-                c1,
-                c2,
-                c3,
+            let (va, vb, vc, vd) = (ld(-1), ld(0), ld(1), ld(2));
+            // 低 4 / 高 4 各用 i16×i16→i32 的乘加，免掉 i16→i32 宽化与运行时 vdup。
+            let lo = vmlal_s16(
+                vmlal_s16(
+                    vmlal_s16(
+                        vmull_s16(vget_low_s16(va), cv.0),
+                        vget_low_s16(vb),
+                        cv.1,
+                    ),
+                    vget_low_s16(vc),
+                    cv.2,
+                ),
+                vget_low_s16(vd),
+                cv.3,
             );
-            let l = vshrq_n_s32(vaddq_s32(lo, r4), 7);
-            let h = vshrq_n_s32(vaddq_s32(hi, r4), 7);
-            let l = vminq_s32(vmaxq_s32(l, zero), v255);
-            let h = vminq_s32(vmaxq_s32(h, zero), v255);
+            let hi = vmlal_s16(
+                vmlal_s16(
+                    vmlal_s16(
+                        vmull_s16(vget_high_s16(va), cv.0),
+                        vget_high_s16(vb),
+                        cv.1,
+                    ),
+                    vget_high_s16(vc),
+                    cv.2,
+                ),
+                vget_high_s16(vd),
+                cv.3,
+            );
+            let l = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lo, r4), 7), zero), v255);
+            let h = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(hi, r4), 7), zero), v255);
             let u = vqmovun_s16(vcombine_s16(vqmovn_s32(l), vqmovn_s32(h)));
             vst1_u8(dst.as_mut_ptr().add(drow + i), u);
             i += 8;
@@ -284,26 +231,32 @@ pub fn single_vertical(
     let (bias, shift) = bias_shift(vmode, r);
     unsafe {
         use std::arch::aarch64::*;
+        let cv = (
+            vdupq_n_s16(c0 as i16),
+            vdupq_n_s16(c1 as i16),
+            vdupq_n_s16(c2 as i16),
+            vdupq_n_s16(c3 as i16),
+        );
+        let bias8 = vdupq_n_s16(bias as i16);
+        let sh = vdupq_n_s16(-shift as i16);
         let mut i = 0usize;
         while i + 8 <= w {
             // ⚠️ 系数 c0 打在 **s(-1)** 上：行基址要上移一行（第一版差一行，
             // A/B 测试当场抓住：224 vs 87）。
-            let a = vld1_u8(src.as_ptr().add(row0 - BUF_STRIDE + i));
-            let b = vld1_u8(src.as_ptr().add(row0 + i));
-            let c = vld1_u8(src.as_ptr().add(row0 + i + BUF_STRIDE));
-            let d = vld1_u8(src.as_ptr().add(row0 + i + 2 * BUF_STRIDE));
-            let (lo, hi) = mac4(
-                widen_u8(a),
-                widen_u8(b),
-                widen_u8(c),
-                widen_u8(d),
-                c0,
-                c1,
-                c2,
-                c3,
-            );
-            let u = shift_clamp_narrow(lo, hi, bias, shift);
-            vst1_u8(dst.as_mut_ptr().add(drow + i), u);
+            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                src.as_ptr().add(row0 - BUF_STRIDE + i),
+            )));
+            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(row0 + i))));
+            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                src.as_ptr().add(row0 + i + BUF_STRIDE),
+            )));
+            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
+                src.as_ptr().add(row0 + i + 2 * BUF_STRIDE),
+            )));
+            let acc = mac4_i16(a, b, c, d, cv);
+            let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
+            // 饱和窄化到 u8 恰好等于 clamp(0,255)。
+            vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
             i += 8;
         }
         while i < w {
@@ -331,25 +284,24 @@ pub fn single_horizontal(
     let (bias, shift) = bias_shift(hmode, rnd);
     unsafe {
         use std::arch::aarch64::*;
+        let cv = (
+            vdupq_n_s16(c0 as i16),
+            vdupq_n_s16(c1 as i16),
+            vdupq_n_s16(c2 as i16),
+            vdupq_n_s16(c3 as i16),
+        );
+        let bias8 = vdupq_n_s16(bias as i16);
+        let sh = vdupq_n_s16(-shift as i16);
         let mut i = 0usize;
         while i + 8 <= w {
             let base = row + i;
-            let a = vld1_u8(src.as_ptr().add(base - 1));
-            let b = vld1_u8(src.as_ptr().add(base));
-            let c = vld1_u8(src.as_ptr().add(base + 1));
-            let d = vld1_u8(src.as_ptr().add(base + 2));
-            let (lo, hi) = mac4(
-                widen_u8(a),
-                widen_u8(b),
-                widen_u8(c),
-                widen_u8(d),
-                c0,
-                c1,
-                c2,
-                c3,
-            );
-            let u = shift_clamp_narrow(lo, hi, bias, shift);
-            vst1_u8(dst.as_mut_ptr().add(drow + i), u);
+            let a = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base - 1))));
+            let b = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base))));
+            let c = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 1))));
+            let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.as_ptr().add(base + 2))));
+            let acc = mac4_i16(a, b, c, d, cv);
+            let out = vshlq_s16(vaddq_s16(acc, bias8), sh);
+            vst1_u8(dst.as_mut_ptr().add(drow + i), vqmovun_s16(out));
             i += 8;
         }
         while i < w {
