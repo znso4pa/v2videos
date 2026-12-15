@@ -1222,6 +1222,7 @@ impl Encoder {
         group_lens: &[usize],
         tns_data: Option<&Tns>,
         write_ics: bool,
+        powers: &[Vec<f64>],
     ) -> crate::Result<(BitWriter, u32)> {
         // `global_gain` = 第一个非零带的 sf（全零帧用 100）。
         let global_gain: u8 = groups
@@ -1252,16 +1253,18 @@ impl Encoder {
         write_tns(&mut w, tns_data);
         w.put(0, 1); // gain control：不做
 
-        for g in groups {
+        for (gi, g) in groups.iter().enumerate() {
+            let gp = &powers[gi];
             for sfb in 0..max_sfb {
                 if g.band_zero[sfb] {
                     continue;
                 }
                 let lo = g.swb[sfb] as usize;
                 let hi = g.swb[sfb + 1] as usize;
-                write_band(
+                write_band_powers(
                     &mut w,
                     &g.spec[lo..hi],
+                    &gp[lo..hi],
                     g.band_sf[sfb].clamp(0, 255) as u8,
                     g.band_cb[sfb],
                 )?;
@@ -1307,7 +1310,7 @@ impl Encoder {
             plans.push(self.plan_group(cache, gi, spec, swb, sf_floor, lambda, &mut prev_sf));
         }
         let lens: Vec<usize> = group_specs.iter().map(|&(_, _, l)| l).collect();
-        self.write_pass(seq, &plans, &lens, tns_data, write_ics)
+        self.write_pass(seq, &plans, &lens, tns_data, write_ics, &cache.powers)
     }
 
 
@@ -1793,6 +1796,7 @@ fn iq(sf: u8) -> f32 {
 /// ⚠️ 是**截断**不是四舍五入 —— 那个 `+0.4054` 是 ffmpeg 调出来的偏置
 /// （`ROUND_STANDARD`），用来补偿 `pow(·, 3/4)` 的均值偏移。
 /// 换成 `round()` 会让所有系数偏大一点。
+#[cfg(test)]
 fn quant_one(a: f32, q34: f32, maxval: i32) -> i32 {
     quant_uncapped(a, q34).min(maxval)
 }
@@ -1807,6 +1811,7 @@ fn quant_one(a: f32, q34: f32, maxval: i32) -> i32 {
 /// 也**不要** `powf(0.75)`：那是 libm 超越函数（几十到上百纳秒），
 /// 而这里是逐系数调的最内层；`x^0.75 = √x · √√x` 两次硬件开方就够。
 /// （ffmpeg 那种 **pow34 查表 + 插值**试过：既没更快，还把质量打掉 0.78 dB → 撤。）
+#[cfg(test)]
 fn quant_uncapped(a: f32, q34: f32) -> i32 {
     round_quant(quant_power(a), f64::from(q34))
 }
@@ -2264,6 +2269,7 @@ fn escape_dist(band: &[f32], qu: &[i32], levels: &[f64; 16], sf: u8) -> f32 {
 /// 解码端算出前导 1 有 9 个 > 8，直接
 /// `error in spectral data, ESC overflow` —— 而且**只在幅度大的素材上发作**，
 /// 纯正弦那种稀疏频谱测不出来。实测在真样本整段转换上撞到的就是这个。
+#[cfg(test)]
 fn escape_coef(a: f32, q34: f32) -> i32 {
     quant_one(a, q34, ESCAPE_COEF_MAX)
 }
@@ -2537,6 +2543,7 @@ pub(crate) fn quantize_band(band: &[f32], sf: u8, cb: u8) -> Vec<i32> {
 /// `pub(crate)` 是为了让解码端能拿它当**写**的 oracle：`decode` 的
 /// `band_codec_round_trips` 用它写出一个频带、再用 `decode_band` 读回来 ——
 /// Huffman / 符号位 / escape 三层里任何一层错，往返都会当场对不上。
+#[cfg(test)]
 pub(crate) fn write_band(w: &mut BitWriter, band: &[f32], sf: u8, cb: u8) -> crate::Result<()> {
     if cb == 0 {
         return Ok(());
@@ -2583,6 +2590,64 @@ pub(crate) fn write_band(w: &mut BitWriter, band: &[f32], sf: u8, cb: u8) -> cra
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// 与 `write_band` 逐位相同，但量化用本帧已经算好的 `|c|^(3/4)`（`powers`），
+/// 省掉每系数两次 `sqrt`。`powers` 与 `band` 一一对应（同一个组的同一段）。
+fn write_band_powers(
+    w: &mut BitWriter,
+    band: &[f32],
+    powers: &[f64],
+    sf: u8,
+    cb: u8,
+) -> crate::Result<()> {
+    if cb == 0 {
+        return Ok(());
+    }
+    let cb = cb as usize;
+    let dim = CB_DIM[cb];
+    let maxval = i32::from(CB_MAXVAL[cb]);
+    let scale = f64::from(q34(sf));
+    let unsigned = CB_UNSIGNED[cb];
+    let idx_tab = &tables::SPECTRAL_CODE[cb - 1];
+    let bit_tab = &tables::SPECTRAL_BITS[cb - 1];
+    let size = tables::SPECTRAL_SIZE[cb - 1] as usize;
+    let vecs = tables::CODEBOOK_VECTORS[cb - 1];
+
+    let mut base = 0usize;
+    for chunk in band.chunks(dim) {
+        let mut q = [0i32; 4];
+        for (j, &c) in chunk.iter().enumerate() {
+            let m = round_quant(powers[base + j], scale).min(maxval);
+            q[j] = if unsigned || c >= 0.0 { m } else { -m };
+        }
+        let off = if unsigned { 0 } else { maxval };
+        let mut curidx = 0usize;
+        for j in 0..dim {
+            curidx = curidx * usize::from(CB_RANGE[cb]) + (q[j] + off) as usize;
+        }
+        if curidx >= size {
+            return Err(Error::Bad("谱系数索引越界（fu 内不该发生）"));
+        }
+        w.put(u32::from(idx_tab[curidx]), u32::from(bit_tab[curidx]));
+        if unsigned {
+            for j in 0..dim {
+                if vecs[curidx * dim + j] != 0 {
+                    w.put(u32::from(chunk[j] < 0.0), 1);
+                }
+            }
+        }
+        if cb == CB_ESC {
+            for j in 0..dim {
+                if vecs[curidx * dim + j] == 64 {
+                    let coef = round_quant(powers[base + j], scale).min(ESCAPE_COEF_MAX);
+                    write_escape(w, coef);
+                }
+            }
+        }
+        base += dim;
     }
     Ok(())
 }
