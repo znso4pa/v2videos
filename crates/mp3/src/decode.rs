@@ -143,18 +143,23 @@ struct Part<'a, 'b> {
 }
 
 impl Part<'_, '_> {
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, n: u32) -> Result<u32> {
-        if self.bits.bit_pos() + n as usize > self.end {
+        let pos = self.bits.bit_pos();
+        if pos + n as usize > self.end {
             return Err(Error::Eof);
         }
         if n == 1 {
-            self.bits.bit()
-        } else {
-            self.bits.u(n)
+            let byte = self.bits.data()[pos >> 3];
+            self.bits.advance(1);
+            return Ok(u32::from((byte >> (7 - (pos & 7))) & 1));
         }
+        let v = self.bits.peek_u(n);
+        self.bits.advance(n);
+        Ok(v)
     }
 
+    #[inline(always)]
     fn vlc(&mut self, table: &Vlc) -> Result<usize> {
         let symbol = table.decode(self.bits)?;
         if self.bits.bit_pos() > self.end {
@@ -163,18 +168,30 @@ impl Part<'_, '_> {
         Ok(symbol)
     }
 
-    #[inline]
+    #[inline(always)]
     fn signed(&mut self, value: usize, linbits: u8) -> Result<i16> {
         if value == 0 {
             return Ok(0);
         }
-        let extra = if value == 15 && linbits != 0 {
-            self.read(linbits.into())? as i16
+        let extra_bits = if value == 15 && linbits != 0 {
+            u32::from(linbits)
         } else {
             0
         };
-        let value = value as i16 + extra;
-        Ok(if self.read(1)? == 0 { value } else { -value })
+        let width = extra_bits + 1;
+        let pos = self.bits.bit_pos();
+        if pos + width as usize > self.end {
+            return Err(Error::Eof);
+        }
+        let raw = if width == 1 {
+            let byte = self.bits.data()[pos >> 3];
+            u32::from((byte >> (7 - (pos & 7))) & 1)
+        } else {
+            self.bits.peek_u(width)
+        };
+        self.bits.advance(width);
+        let value = value as i16 + (raw >> 1) as i16;
+        Ok(if raw & 1 == 0 { value } else { -value })
     }
 }
 
