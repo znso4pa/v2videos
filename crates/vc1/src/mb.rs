@@ -30,13 +30,13 @@ fn vlc_u16(t: &[[u16; 2]]) -> Vlc {
 }
 
 /// 宏块类型（I 帧的 CBP）：**就是** MS-MPEG-4 那张 `ff_msmp4_mb_i_vlc`。
-fn vlc_mb_intra() -> &'static Vlc {
+pub(crate) fn vlc_mb_intra() -> &'static Vlc {
     static V: std::sync::OnceLock<Vlc> = std::sync::OnceLock::new();
     V.get_or_init(|| Vlc::new(&v2v_msmpeg4::tables::MB_INTRA))
 }
 
 /// DC 差分：`[dc_table_index][亮度/色度]`，同样是 MS-MPEG-4 那张 `ff_msmp4_dc_vlc`。
-fn vlc_dc(table: usize, chroma: bool) -> &'static Vlc {
+pub(crate) fn vlc_dc(table: usize, chroma: bool) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     let all = V.get_or_init(|| {
         let mut out = Vec::with_capacity(4);
@@ -51,7 +51,7 @@ fn vlc_dc(table: usize, chroma: bool) -> &'static Vlc {
 }
 
 /// AC 系数：8 个编码集各一张。
-fn vlc_ac(codingset: usize) -> &'static Vlc {
+pub(crate) fn vlc_ac(codingset: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     let all = V.get_or_init(|| {
         tables::AC_TABLES
@@ -62,27 +62,27 @@ fn vlc_ac(codingset: usize) -> &'static Vlc {
     &all[codingset]
 }
 
-fn vlc_p_cbpcy(tab: usize) -> &'static Vlc {
+pub(crate) fn vlc_p_cbpcy(tab: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     &V.get_or_init(|| tables::P_CBPCY_VLC.iter().map(|t| vlc_u16(t)).collect())[tab]
 }
 
-fn vlc_p_mv_diff(tab: usize) -> &'static Vlc {
+pub(crate) fn vlc_p_mv_diff(tab: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     &V.get_or_init(|| tables::P_MV_DIFF_VLC.iter().map(|t| vlc_u16(t)).collect())[tab]
 }
 
-fn vlc_ttmb(tab: usize) -> &'static Vlc {
+pub(crate) fn vlc_ttmb(tab: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     &V.get_or_init(|| tables::TTMB_VLC.iter().map(|t| vlc_u16(t)).collect())[tab]
 }
 
-fn vlc_ttblk(tab: usize) -> &'static Vlc {
+pub(crate) fn vlc_ttblk(tab: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     &V.get_or_init(|| tables::TTBLK_VLC.iter().map(|t| vlc_u16(t)).collect())[tab]
 }
 
-fn vlc_subblkpat(tab: usize) -> &'static Vlc {
+pub(crate) fn vlc_subblkpat(tab: usize) -> &'static Vlc {
     static V: std::sync::OnceLock<Vec<Vlc>> = std::sync::OnceLock::new();
     &V.get_or_init(|| tables::SUBBLKPAT_VLC.iter().map(|t| vlc_u16(t)).collect())[tab]
 }
@@ -275,6 +275,8 @@ impl Ctx<'_, '_> {
             _ => tables::CS_MID_RATE_INTRA as usize,
         };
         self.codingset2 = self.coding_set2();
+        self.vlc_ac1 = vlc_ac(self.codingset);
+        self.vlc_ac2 = vlc_ac(self.codingset2);
         // I 帧的 DC 定标整帧一样（y 与 c 各查各的表）。
         self.y_dc_scale = tables::DC_SCALE[self.hdr.pq as usize] as i32;
         self.c_dc_scale = c_dc_scale(self.y_dc_scale);
@@ -313,7 +315,7 @@ impl Ctx<'_, '_> {
     }
 
     fn decode_i_mb(&mut self, mbx: usize, mby: usize) -> Result<()> {
-        let cbp = vlc_mb_intra().decode(&mut self.r)? as u32;
+        let cbp = self.vlc_intra.decode(&mut self.r)? as u32;
         let ac_pred = self.r.bit()? != 0;
         // ⚠️ 重叠平滑真的在跑的时候，I 帧的块值是**以 0 为中心**的残差
         // （写像素时要 +128）。上游 `vc1_decode_i_blocks`：
@@ -354,6 +356,8 @@ impl Ctx<'_, '_> {
             _ => tables::CS_MID_RATE_INTRA as usize,
         };
         self.codingset2 = self.coding_set2();
+        self.vlc_ac1 = vlc_ac(self.codingset);
+        self.vlc_ac2 = vlc_ac(self.codingset2);
         self.tt_index = (self.hdr.pq > 4) as usize + (self.hdr.pq > 12) as usize;
 
         for mby in 0..self.mb_height {
@@ -375,9 +379,8 @@ impl Ctx<'_, '_> {
     ///
     /// 返回 `(dmv_x, dmv_y, mb_intra, mb_has_coeffs)`。
     fn get_mvdata(&mut self) -> Result<(i32, i32, bool, bool)> {
-        let mv_table_index = self.mv_table_index() as usize;
         let qs = self.quarter_sample();
-        let mut index = 1 + vlc_p_mv_diff(mv_table_index).decode(&mut self.r)? as i32;
+        let mut index = 1 + self.vlc_mv_diff.decode(&mut self.r)? as i32;
         let mb_has_coeffs;
         if index > 36 {
             mb_has_coeffs = true;
@@ -493,9 +496,9 @@ impl Ctx<'_, '_> {
             };
             (fourmv, skipped)
         };
-        let (cbptab, tt, ttmbf) = {
+        let (tt, ttmbf) = {
             let p = self.hdr.p.as_ref().unwrap();
-            (p.cbptab, p.tt, p.ttmbf)
+            (p.tt, p.ttmbf)
         };
         let mb_pos = self.mbidx(mbx, mby);
         // 本宏块六个块在 b8 网格上的下标与色度 DC 网格下标：循环里反复用，算一次。
@@ -535,7 +538,7 @@ impl Ctx<'_, '_> {
                     if mb_intra {
                         ac_pred = self.r.bit()? != 0;
                     }
-                    cbp = vlc_p_cbpcy(cbptab as usize).decode(&mut self.r)? as u32;
+                    cbp = self.vlc_cbpc.decode(&mut self.r)? as u32;
                     mquant = self.get_mquant(mquant, mbx, mby)?;
                 } else {
                     mquant = self.hdr.pq as i32;
@@ -545,7 +548,7 @@ impl Ctx<'_, '_> {
 
                 let mut ttmb: i32 = tt as i32;
                 if !ttmbf && !mb_intra && mb_has_coeffs {
-                    ttmb = vlc_ttmb(self.tt_index).decode(&mut self.r)? as i32;
+                    ttmb = self.vlc_ttmb.decode(&mut self.r)? as i32;
                 }
                 if !mb_intra {
                     self.mc_1mv(mbx, mby);
@@ -599,7 +602,7 @@ impl Ctx<'_, '_> {
                 let mut coded_inter = false;
                 let mut is_intra = [false; 6];
                 let mut is_coded = [false; 6];
-                let cbp = vlc_p_cbpcy(cbptab as usize).decode(&mut self.r)? as u32;
+                let cbp = self.vlc_cbpc.decode(&mut self.r)? as u32;
                 for i in 0..6usize {
                     let val = (cbp >> (5 - i)) & 1;
                     if i < 4 {
@@ -669,7 +672,7 @@ impl Ctx<'_, '_> {
 
                 let mut ttmb: i32 = tt as i32;
                 if !ttmbf && coded_inter {
-                    ttmb = vlc_ttmb(self.tt_index).decode(&mut self.r)? as i32;
+                    ttmb = self.vlc_ttmb.decode(&mut self.r)? as i32;
                 }
                 let mut first_block = true;
                 for i in 0..6usize {
@@ -733,6 +736,8 @@ impl Ctx<'_, '_> {
             _ => tables::CS_MID_RATE_INTRA as usize,
         };
         self.codingset2 = self.coding_set2();
+        self.vlc_ac1 = vlc_ac(self.codingset);
+        self.vlc_ac2 = vlc_ac(self.codingset2);
         self.tt_index = (self.hdr.pq > 4) as usize + (self.hdr.pq > 12) as usize;
 
         for mby in 0..self.mb_height {
@@ -787,9 +792,9 @@ impl Ctx<'_, '_> {
             };
             (direct, skipped)
         };
-        let (cbptab, tt, ttmbf) = {
+        let (tt, ttmbf) = {
             let b = self.hdr.b.as_ref().unwrap();
-            (b.cbptab, b.tt, b.ttmbf)
+            (b.tt, b.ttmbf)
         };
         let bfrac = self.hdr.b.as_ref().map_or(0, |b| b.bfraction);
         let mb_pos = self.mbidx(mbx, mby);
@@ -879,12 +884,12 @@ impl Ctx<'_, '_> {
         }
 
         if direct {
-            let cbp = vlc_p_cbpcy(cbptab as usize).decode(&mut self.r)? as u32;
+            let cbp = self.vlc_cbpc.decode(&mut self.r)? as u32;
             mquant = self.get_mquant(mquant, mbx, mby)?;
             self.mbp.qscale[mb_pos] = mquant;
             let mut ttmb: i32 = tt as i32;
             if !ttmbf {
-                ttmb = vlc_ttmb(self.tt_index).decode(&mut self.r)? as i32;
+                ttmb = self.vlc_ttmb.decode(&mut self.r)? as i32;
             }
             dmv_x = [0; 2];
             dmv_y = [0; 2];
@@ -945,14 +950,14 @@ impl Ctx<'_, '_> {
             } else {
                 ac_pred = self.r.bit()? != 0;
             }
-            cbp = vlc_p_cbpcy(cbptab as usize).decode(&mut self.r)? as u32;
+            cbp = self.vlc_cbpc.decode(&mut self.r)? as u32;
             mquant = self.get_mquant(mquant, mbx, mby)?;
             self.mbp.qscale[mb_pos] = mquant;
         }
 
         let mut ttmb: i32 = tt as i32;
         if !ttmbf && !mb_intra && mb_has_coeffs {
-            ttmb = vlc_ttmb(self.tt_index).decode(&mut self.r)? as i32;
+            ttmb = self.vlc_ttmb.decode(&mut self.r)? as i32;
         }
 
         let mut first_block = true;
@@ -1032,7 +1037,8 @@ impl Ctx<'_, '_> {
         let pquantizer = self.hdr.pquantizer;
 
         // ---- DC ----
-        let mut dcdiff = vlc_dc(self.hdr.dc_table_index as usize, n >= 4).decode(&mut self.r)? as i32;
+        let dc_vlc = if n < 4 { self.vlc_dc_y } else { self.vlc_dc_c };
+        let mut dcdiff = dc_vlc.decode(&mut self.r)? as i32;
         if dcdiff != 0 {
             let m = if pq == 1 || pq == 2 { 3 - pq } else { 0 };
             if dcdiff == 119 {
@@ -1067,7 +1073,7 @@ impl Ctx<'_, '_> {
             // ⚠️ 色度块走的是 `codingset2`（上游 `(k < 4) ? codingset : codingset2`）——
             // 两套码表在有些帧里恰好解出同一串符号，所以这条错了会「大部分时候看着对」。
             let cs = if n < 4 { self.codingset } else { self.codingset2 };
-            let vlc = vlc_ac(cs);
+            let vlc = if n < 4 { self.vlc_ac1 } else { self.vlc_ac2 };
             let last_sym = tables::AC_SIZES[cs] as usize - 1;
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
@@ -1175,7 +1181,8 @@ impl Ctx<'_, '_> {
         self.c_dc_scale = c_dc_scale(self.y_dc_scale);
 
         // ---- DC ----
-        let mut dcdiff = vlc_dc(self.hdr.dc_table_index as usize, n >= 4).decode(&mut self.r)? as i32;
+        let dc_vlc = if n < 4 { self.vlc_dc_y } else { self.vlc_dc_c };
+        let mut dcdiff = dc_vlc.decode(&mut self.r)? as i32;
         if dcdiff != 0 {
             let m = if quant == 1 || quant == 2 { 3 - quant } else { 0 };
             if dcdiff == 119 {
@@ -1223,7 +1230,7 @@ impl Ctx<'_, '_> {
         if coded {
             let zz = &self.scans.zz_8x8[0];
             let cs = if n < 4 { self.codingset } else { self.codingset2 };
-            let vlc = vlc_ac(cs);
+            let vlc = if n < 4 { self.vlc_ac1 } else { self.vlc_ac2 };
             let last_sym = tables::AC_SIZES[cs] as usize - 1;
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
@@ -1375,11 +1382,11 @@ impl Ctx<'_, '_> {
         let mut ttblk = (ttmb & 7) as u32;
         let mut subblkpat = 0u32;
         if ttmb == -1 {
-            let idx = vlc_ttblk(self.tt_index).decode(&mut self.r)?;
+            let idx = self.vlc_ttblk.decode(&mut self.r)?;
             ttblk = tables::TTBLK_TO_TT[self.tt_index][idx] as u32;
         }
         if ttblk == tables::TT_4X4 as u32 {
-            subblkpat = !(vlc_subblkpat(self.tt_index).decode(&mut self.r)? as u32 + 1);
+            subblkpat = !(self.vlc_subblkpat.decode(&mut self.r)? as u32 + 1);
         }
         if ttblk != tables::TT_8X8 as u32
             && ttblk != tables::TT_4X4 as u32
@@ -1415,7 +1422,7 @@ impl Ctx<'_, '_> {
         let stride = self.plane_stride(plane);
         let pat;
         let cs = self.codingset2;
-        let vlc = vlc_ac(cs);
+        let vlc = self.vlc_ac2;
         let last_sym = tables::AC_SIZES[cs] as usize - 1;
         let idx_dec = &tables::AC_INDEX_DECODE[cs];
         let last_decode = tables::AC_LAST_DECODE[cs] as usize;

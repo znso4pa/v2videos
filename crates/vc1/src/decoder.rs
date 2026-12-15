@@ -23,7 +23,7 @@
 //! （它依赖「哪个宏块已经写好了」），所以 `decode_i_blocks` / `decode_p_blocks`
 //! 里那两行 `loop_filter` 不能挪。
 
-use v2v_kernel::{BitReader, Error, Result};
+use v2v_kernel::{BitReader, Error, Result, Vlc};
 use v2v_kernel::mc::Planes;
 
 use crate::header::{FrameHeader, HeaderState, PictType, SeqHeader};
@@ -368,12 +368,23 @@ impl Decoder {
 
         let bits_used;
         {
-            let (ttmbf, mspel, quarter_sample, mv_table_index) = match (&hdr.p, &hdr.b) {
-                (Some(p), _) => (p.ttmbf, p.mspel, p.quarter_sample, p.mv_table_index),
-                (_, Some(b)) => (b.ttmbf, b.mspel, b.quarter_sample, b.mv_table_index),
-                _ => (true, false, false, 0),
-            };
+            let (ttmbf, mspel, quarter_sample, mv_table_index, cbptab) =
+                match (&hdr.p, &hdr.b) {
+                    (Some(p), _) => (p.ttmbf, p.mspel, p.quarter_sample, p.mv_table_index, p.cbptab),
+                    (_, Some(b)) => (b.ttmbf, b.mspel, b.quarter_sample, b.mv_table_index, b.cbptab),
+                    _ => (true, false, false, 0, 0),
+                };
             let esc59 = hdr.pq < 8 || hdr.dquant.is_some();
+            let dc_tab = hdr.dc_table_index as usize;
+            let vlc_dc_y = crate::mb::vlc_dc(dc_tab, false);
+            let vlc_dc_c = crate::mb::vlc_dc(dc_tab, true);
+            let vlc_cbpc = crate::mb::vlc_p_cbpcy(cbptab as usize);
+            let vlc_mv_diff = crate::mb::vlc_p_mv_diff(mv_table_index as usize);
+            let tt_index = (hdr.pq > 4) as usize + (hdr.pq > 12) as usize;
+            let vlc_ttmb = crate::mb::vlc_ttmb(tt_index);
+            let vlc_ttblk = crate::mb::vlc_ttblk(tt_index);
+            let vlc_subblkpat = crate::mb::vlc_subblkpat(tt_index);
+            let vlc_ac0 = crate::mb::vlc_ac(0);
             let mut ctx = Ctx {
                 seq: self.seq,
                 hdr: &hdr,
@@ -410,8 +421,17 @@ impl Decoder {
                 ttmbf,
                 mspel,
                 quarter_sample,
-                mv_table_index,
                 esc59,
+                vlc_ac1: vlc_ac0,
+                vlc_ac2: vlc_ac0,
+                vlc_dc_y,
+                vlc_dc_c,
+                vlc_intra: crate::mb::vlc_mb_intra(),
+                vlc_cbpc,
+                vlc_mv_diff,
+                vlc_ttmb,
+                vlc_ttblk,
+                vlc_subblkpat,
             };
             match hdr.pict_type {
                 PictType::I => ctx.decode_i_blocks()?,
@@ -608,9 +628,19 @@ pub(crate) struct Ctx<'a, 'b> {
     pub ttmbf: bool,
     pub mspel: bool,
     pub quarter_sample: bool,
-    pub mv_table_index: u8,
     /// ESC3 走表 59（`pq < 8 || dquant`）还是表 60。
     pub esc59: bool,
+    /// 帧级 VLC 表引用（每帧取一次，省掉逐块 OnceLock 查找）。
+    pub vlc_ac1: &'static Vlc,
+    pub vlc_ac2: &'static Vlc,
+    pub vlc_dc_y: &'static Vlc,
+    pub vlc_dc_c: &'static Vlc,
+    pub vlc_intra: &'static Vlc,
+    pub vlc_cbpc: &'static Vlc,
+    pub vlc_mv_diff: &'static Vlc,
+    pub vlc_ttmb: &'static Vlc,
+    pub vlc_ttblk: &'static Vlc,
+    pub vlc_subblkpat: &'static Vlc,
 }
 
 impl Ctx<'_, '_> {
@@ -707,11 +737,5 @@ impl Ctx<'_, '_> {
     #[inline]
     pub(crate) fn quarter_sample(&self) -> bool {
         self.quarter_sample
-    }
-
-    /// 本帧的 `mv_table_index`（P 与 B 帧头里都有这一位）。
-    #[inline]
-    pub(crate) fn mv_table_index(&self) -> u8 {
-        self.mv_table_index
     }
 }
