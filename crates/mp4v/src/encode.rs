@@ -244,6 +244,9 @@ pub struct Encoder {
     /// ⚠️ 存的是**重建**而不是原始帧 —— 解码器手里只有重建，编码器要是拿原始帧当参考，
     /// 误差就会一帧一帧地分叉出去。
     reference: Option<Planes>,
+    /// 备用的重建缓冲：上一帧的参考帧在换成新参考后留在这里，下一帧直接拿来当草稿
+    /// （每个宏块都会被 MC 覆盖 / 重建写满，不用清零，也不用每帧重新分配）。
+    spare: Option<Planes>,
     /// 距上一个 I 帧编了多少帧（周期 I 帧用）。
     frames_since_i: usize,
     /// **上一帧是不是关键帧（I 帧）** —— 封装器写载荷的关键帧位要用。
@@ -386,6 +389,7 @@ impl Encoder {
             frame_index: 0,
             last_time_base: 0,
             reference: None,
+            spare: None,
             frames_since_i: 0,
             last_key_frame: false,
             intra_mbs_last: 0,
@@ -530,7 +534,8 @@ impl Encoder {
         let mut dc = DcGrid::new(mb_w, mb_h, y_dc_scale, c_dc_scale);
         let mut ac = AcGrid::new(mb_w, mb_h);
         // 重建缓冲：**下一帧的 P 要拿它当参考**，所以即使这帧是 I 也要重建。
-        let mut cur = Planes::new(pw, ph);
+        // 上一帧的参考直接拿来复用：整帧每个块都会被 `reconstruct_intra` 覆盖。
+        let mut cur = self.reference.take().unwrap_or_else(|| Planes::new(pw, ph));
 
         let mut plan = IntraPlan::new();
         for mby in 0..mb_h {
@@ -623,9 +628,10 @@ impl Encoder {
 
         // 时间预测要用**参考帧**的 MV 场 —— 取出来（绕开借用），编完再写回本帧的。
         let mv_prev = std::mem::take(&mut self.mv_prev);
+        let cur = self.spare.take().unwrap_or_else(|| Planes::new(pw, ph));
         let mut st = PState {
             refp: &refp,
-            cur: Planes::new(pw, ph),
+            cur,
             sy: &sy,
             su: &su,
             sv: &sv,
@@ -660,6 +666,7 @@ impl Encoder {
         self.reference = Some(st.cur);
         // 本帧的 MV 场留给下一帧当**时间预测**的起点。
         self.mv_prev = std::mem::take(&mut st.mv);
+        self.spare = Some(refp);
         Ok(self.note_frame(w.finish(), qscale))
     }
 
