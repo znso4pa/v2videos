@@ -2063,18 +2063,81 @@ fn band_cost_rd(
 
     // 相同封顶的码本共享逐系数的重建值。第一个不截断任何系数的普通码本
     // 之后，所有更大码本（含 escape）都给出同一失真，平手仍选编号较小者。
+    //
+    // 各码本的失真在同一次遍历里算完：每个累加器仍按原来的顺序做 f32 加法，
+    // 所以逐位相同，只是把「逐码本重读 band/qu、重复 f64 转换」并成一趟。
     let levels = distortion_levels(sf);
-    let mut best: Option<(f32, u8)> = None;
-    for cb in [1usize, 3, 5, 7, 9] {
-        let limit = i32::from(CB_MAXVAL[cb]);
-        let dist = band_dist(band, qu, levels, limit);
-        if best.is_none_or(|(cost, _)| dist < cost) {
-            best = Some((dist, cb as u8));
-        }
-        if peak <= limit {
-            break;
-        }
+    macro_rules! dists {
+        ($($a:ident = $lim:literal),+) => {{
+            $(let mut $a = 0f32;)+
+            for (&c, &q) in band.iter().zip(qu.iter()) {
+                let abs = f64::from(c.abs());
+                let q = q as usize;
+                $(
+                    let d = abs - levels[q.min($lim)];
+                    $a += (d * d) as f32;
+                )+
+            }
+            ($($a,)+)
+        }};
     }
+    let mut best: Option<(f32, u8)> = match peak {
+        p if p <= 1 => {
+            let (d0,) = dists!(a0 = 1usize);
+            Some((d0, 1))
+        }
+        p if p <= 2 => {
+            let (d0, d1,) = dists!(a0 = 1usize, a1 = 2usize);
+            let mut best = (d0, 1u8);
+            if d1 < best.0 {
+                best = (d1, 3);
+            }
+            Some(best)
+        }
+        p if p <= 4 => {
+            let (d0, d1, d2,) = dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize);
+            let mut best = (d0, 1u8);
+            if d1 < best.0 {
+                best = (d1, 3);
+            }
+            if d2 < best.0 {
+                best = (d2, 5);
+            }
+            Some(best)
+        }
+        p if p <= 7 => {
+            let (d0, d1, d2, d3,) = dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize, a3 = 7usize);
+            let mut best = (d0, 1u8);
+            if d1 < best.0 {
+                best = (d1, 3);
+            }
+            if d2 < best.0 {
+                best = (d2, 5);
+            }
+            if d3 < best.0 {
+                best = (d3, 7);
+            }
+            Some(best)
+        }
+        _ => {
+            let (d0, d1, d2, d3, d4,) =
+                dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize, a3 = 7usize, a4 = 12usize);
+            let mut best = (d0, 1u8);
+            if d1 < best.0 {
+                best = (d1, 3);
+            }
+            if d2 < best.0 {
+                best = (d2, 5);
+            }
+            if d3 < best.0 {
+                best = (d3, 7);
+            }
+            if d4 < best.0 {
+                best = (d4, 9);
+            }
+            Some(best)
+        }
+    };
     if peak > i32::from(CB_MAXVAL[9]) {
         let dist = escape_dist(band, qu, levels, sf);
         if best.is_none_or(|(cost, _)| dist < cost) {
@@ -2173,16 +2236,6 @@ fn distortion_levels(sf: u8) -> &'static [f64; 16] {
             std::array::from_fn(|q| f64::from(vectors[2 * q + 1]) * gain)
         })
     })[sf as usize]
-}
-
-fn band_dist(band: &[f32], qu: &[i32], levels: &[f64; 16], limit: i32) -> f32 {
-    band.iter()
-        .zip(qu)
-        .map(|(&c, &q)| {
-            let d = f64::from(c.abs()) - levels[q.min(limit) as usize];
-            (d * d) as f32
-        })
-        .sum()
 }
 
 fn escape_dist(band: &[f32], qu: &[i32], levels: &[f64; 16], sf: u8) -> f32 {
