@@ -1353,6 +1353,7 @@ impl PState<'_> {
         let mut cbp_i = 0usize;
         for (n, slot) in self.qb.iter_mut().enumerate() {
             let mut nonzero = false;
+            let mut any = 0i32;
             // ⚠️ **按行取切片再逐元素读**，不要写成 `plane[(oy+r)*pw + ox + c]`。
             // 后者每读一个像素一次边界检查（一块 128 次、一个宏块 768 次），
             // 而且 `pw` 是运行期值，LLVM 证不出「8 个下标都安全」。
@@ -1370,7 +1371,9 @@ impl PState<'_> {
                     let s = &self.sy[at..at + 8];
                     let c = &self.cur.y[at..at + 8];
                     for (o, (&a, &b)) in out.iter_mut().zip(s.iter().zip(c)) {
-                        *o = a as i32 - b as i32;
+                        let d = a as i32 - b as i32;
+                        *o = d;
+                        any |= d;
                     }
                 }
             } else {
@@ -1382,9 +1385,16 @@ impl PState<'_> {
                     let s = &plane[at..at + 8];
                     let c = &cur_plane[at..at + 8];
                     for (o, (&a, &b)) in out.iter_mut().zip(s.iter().zip(c)) {
-                        *o = a as i32 - b as i32;
+                        let d = a as i32 - b as i32;
+                        *o = d;
+                        any |= d;
                     }
                 }
+            }
+            if any == 0 {
+                // 残差全 0：DCT 与量化都只会得到全 0，直接填零跳过两趟。
+                slot.fill(0);
+                continue;
             }
             fdct_i(&res, 8, &mut coef);
             // 走**特化到帧间**的那一份：`intra` 在这里恒为 false，交给 `quantize`
