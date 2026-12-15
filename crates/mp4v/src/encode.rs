@@ -561,7 +561,7 @@ impl Encoder {
                     u32::MAX,
                 )?;
                 debug_assert!(ok, "`u32::MAX` 的 limit 不会早退");
-                write_intra_plan(&mut w, MbFlavour::IntraI, &plan, rl)?;
+                write_intra_plan(&mut w, MbFlavour::IntraI, &mut plan, rl)?;
 
                 // ---- 6. 重建（AC 预测不影响重建 —— 解码端会把预测加回来）----
                 reconstruct_intra(
@@ -982,7 +982,7 @@ fn plan_intra(
 fn write_intra_plan<S: Sink>(
     w: &mut S,
     flavour: MbFlavour,
-    plan: &IntraPlan,
+    plan: &mut IntraPlan,
     rl_intra: &EncodeRl,
 ) -> Result<()> {
     write_mb_header(w, flavour, plan.cbp, plan.ac_pred)?;
@@ -992,13 +992,25 @@ fn write_intra_plan<S: Sink>(
             continue;
         }
         if plan.ac_pred {
-            let mut b = plan.blocks[n];
-            apply_ac_pred(&mut b, &plan.nb[n], usize::from(plan.dirs[n]));
-            match plan.scan[n] {
-                SCAN_ZIGZAG => write_ac::<SCAN_ZIGZAG, true, true, _>(w, rl_intra, &b)?,
-                SCAN_V => write_ac::<SCAN_V, true, true, _>(w, rl_intra, &b)?,
-                _ => write_ac::<SCAN_H, true, true, _>(w, rl_intra, &b)?,
+            let nb = plan.nb[n];
+            let dir = usize::from(plan.dirs[n]);
+            apply_ac_pred(&mut plan.blocks[n], &nb, dir);
+            let scan = plan.scan[n];
+            let res = match scan {
+                SCAN_ZIGZAG => write_ac::<SCAN_ZIGZAG, true, true, _>(w, rl_intra, &plan.blocks[n]),
+                SCAN_V => write_ac::<SCAN_V, true, true, _>(w, rl_intra, &plan.blocks[n]),
+                _ => write_ac::<SCAN_H, true, true, _>(w, rl_intra, &plan.blocks[n]),
             };
+            if dir == 0 {
+                for i in 1..8 {
+                    plan.blocks[n][i * 8] += i32::from(nb[i]);
+                }
+            } else {
+                for i in 1..8 {
+                    plan.blocks[n][i] += i32::from(nb[8 + i]);
+                }
+            }
+            res?;
         } else {
             write_ac::<SCAN_ZIGZAG, true, true, _>(w, rl_intra, &plan.blocks[n])?;
         }
@@ -1558,7 +1570,7 @@ impl PState<'_> {
             // 帧内赢了：把刚写进去的帧间候选退掉，改写真位流。
             // DC / AC 网格保留（`plan_intra` 已经写进去了），快照直接丢掉。
             w.rewind(mark);
-            write_intra_plan(w, MbFlavour::IntraP, &self.intra, self.rl_intra)?;
+            write_intra_plan(w, MbFlavour::IntraP, &mut self.intra, self.rl_intra)?;
             reconstruct_intra(
                 &mut self.cur,
                 mbx,
@@ -2919,7 +2931,7 @@ mod tests {
                 assert!(ok, "limit 是 u32::MAX，不会早退");
 
                 let mut w = BitWriter::new();
-                write_intra_plan(&mut w, MbFlavour::IntraI, &plan, rl).unwrap();
+                write_intra_plan(&mut w, MbFlavour::IntraI, &mut plan, rl).unwrap();
                 assert_eq!(
                     plan.bits as usize,
                     w.bit_pos(),
