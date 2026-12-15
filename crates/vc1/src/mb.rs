@@ -136,7 +136,7 @@ fn dc_rescale(v: i32, q2: i32, dqscale_index: i32) -> i32 {
 /// 热路径（非 escape）内联进来：每个块都要调用几十次，参数里的 VLC / 派生表
 /// 由调用方按块提前取好，省掉逐系数一次 `OnceLock` + 表头下标与边界检查。
 /// escape 分支很少走，单独冷函数，避免把热路径撑大而阻止内联。
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn decode_ac_coeff(
     r: &mut BitReader<'_>,
