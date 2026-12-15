@@ -985,23 +985,64 @@ fn motion_estimate(
     // 修好下面的 MV 夹之后它不再崩（那份样本 49.94 对 49.92），但**速度忽好忽坏**
     // （六份样本 0.874~1.161×，三份更慢），只换来体积 −0.39% —— 我们要的是速度，不值。
     let centers = [(0i32, 0i32), (pred.0 >> 1, pred.1 >> 1)];
+    // `converged`：当前 `best` 的 4 个 2 像素邻点都刚在同一个 `best_sad` 下评过且没赢。
+    // 这时再走同一个菱形是纯重复（同样的候选、同样的上限，必然还是不赢）。
+    let mut converged = false;
     for (i, c) in centers.into_iter().enumerate() {
         if i > 0 && centers[..i].contains(&c) {
             continue; // 起点重合时别走两遍
         }
         let c = clamp2(c);
-        let s = sad_of(c, best_sad);
+        // `c == best` 时结果必是 `best_sad`（同一个候选、上限不高于精确值），省一次 SAD。
+        let s = if c == best { best_sad } else { sad_of(c, best_sad) };
         if s < best_sad {
             best_sad = s;
             best = c;
+            converged = false;
+        }
+        if converged {
+            continue;
         }
         // 菱形：每次只看上下左右四个 2 像素步长的点，谁最好就从谁继续走。
+        let mut cur = best;
+        let mut stopped = false;
+        for _ in 0..DIAMOND_STEPS {
+            let base = cur;
+            let mut improved = false;
+            for (dx, dy) in [(2i32, 0i32), (-2, 0), (0, 2), (0, -2)] {
+                let cand = clamp2((base.0 + dx, base.1 + dy));
+                if cand == best {
+                    continue;
+                }
+                let s = sad_of(cand, best_sad);
+                if s < best_sad {
+                    best_sad = s;
+                    best = cand;
+                    improved = true;
+                }
+            }
+            if !improved {
+                stopped = true;
+                break;
+            }
+            cur = best;
+        }
+        converged = stopped;
+    }
+    // 细化一：**八邻域步进**（半像素步长 2 = 1 像素粒度），走到不再改善。
+    //
+    // 原来是最优周围 ±1.5 像素的一个 4×4 固定网格（16 个候选）。改成八邻域步进：
+    // 候选更少，而且**覆盖对角线**（4 邻域菱形不覆盖 (±2,±2)，那正是固定网格多出来的那几个）。
+    if !converged {
         let mut cur = best;
         for _ in 0..DIAMOND_STEPS {
             let base = cur;
             let mut improved = false;
             for (dx, dy) in [(2i32, 0i32), (-2, 0), (0, 2), (0, -2)] {
                 let cand = clamp2((base.0 + dx, base.1 + dy));
+                if cand == best {
+                    continue;
+                }
                 let s = sad_of(cand, best_sad);
                 if s < best_sad {
                     best_sad = s;
@@ -1015,33 +1056,14 @@ fn motion_estimate(
             cur = best;
         }
     }
-    // 细化一：**八邻域步进**（半像素步长 2 = 1 像素粒度），走到不再改善。
-    //
-    // 原来是最优周围 ±1.5 像素的一个 4×4 固定网格（16 个候选）。改成八邻域步进：
-    // 候选更少，而且**覆盖对角线**（4 邻域菱形不覆盖 (±2,±2)，那正是固定网格多出来的那几个）。
-    let mut cur = best;
-    for _ in 0..DIAMOND_STEPS {
-        let base = cur;
-        let mut improved = false;
-        for (dx, dy) in [(2i32, 0i32), (-2, 0), (0, 2), (0, -2)] {
-            let cand = clamp2((base.0 + dx, base.1 + dy));
-            let s = sad_of(cand, best_sad);
-            if s < best_sad {
-                best_sad = s;
-                best = cand;
-                improved = true;
-            }
-        }
-        if !improved {
-            break;
-        }
-        cur = best;
-    }
     // 细化二：±0.5 像素收尾
     let base = best;
     for dy in -1..=1i32 {
         for dx in -1..=1i32 {
             let cand = clamp2((base.0 + dx, base.1 + dy));
+            if cand == best {
+                continue;
+            }
             let s = sad_of(cand, best_sad);
             if s < best_sad {
                 best_sad = s;
