@@ -2680,15 +2680,86 @@ fn write_band_powers(
 
     let off = if unsigned { 0 } else { maxval };
     let range = usize::from(CB_RANGE[cb]);
+    let n = band.len();
     let mut base = 0usize;
-    for chunk in band.chunks(dim) {
+    macro_rules! emit {
+        ($curidx:expr, $base:expr, $dim:literal) => {{
+            let curidx = $curidx;
+            if curidx >= size {
+                return Err(Error::Bad("谱系数索引越界（fu 内不该发生）"));
+            }
+            w.put(u32::from(idx_tab[curidx]), u32::from(bit_tab[curidx]));
+            if unsigned {
+                for j in 0..$dim {
+                    if vecs[curidx * $dim + j] != 0 {
+                        w.put(u32::from(band[$base + j] < 0.0), 1);
+                    }
+                }
+            }
+            if cb == CB_ESC {
+                for j in 0..$dim {
+                    if vecs[curidx * $dim + j] == 64 {
+                        let coef =
+                            round_quant(powers[$base + j], scale).min(ESCAPE_COEF_MAX);
+                        write_escape(w, coef);
+                    }
+                }
+            }
+        }};
+    }
+    if dim == 4 {
+        while base + 4 <= n {
+            let curidx = if unsigned {
+                let v0 = round_quant(powers[base], scale).min(maxval) as usize;
+                let v1 = round_quant(powers[base + 1], scale).min(maxval) as usize;
+                let v2 = round_quant(powers[base + 2], scale).min(maxval) as usize;
+                let v3 = round_quant(powers[base + 3], scale).min(maxval) as usize;
+                ((v0 * range + v1) * range + v2) * range + v3
+            } else {
+                let level = |j: usize| {
+                    let m = round_quant(powers[base + j], scale).min(maxval);
+                    let c = band[base + j];
+                    ((if c >= 0.0 { m } else { -m }) + off) as usize
+                };
+                let v0 = level(0);
+                let v1 = level(1);
+                let v2 = level(2);
+                let v3 = level(3);
+                ((v0 * range + v1) * range + v2) * range + v3
+            };
+            emit!(curidx, base, 4);
+            base += 4;
+        }
+    } else {
+        while base + 2 <= n {
+            let curidx = if unsigned {
+                let v0 = round_quant(powers[base], scale).min(maxval) as usize;
+                let v1 = round_quant(powers[base + 1], scale).min(maxval) as usize;
+                v0 * range + v1
+            } else {
+                let level = |j: usize| {
+                    let m = round_quant(powers[base + j], scale).min(maxval);
+                    let c = band[base + j];
+                    ((if c >= 0.0 { m } else { -m }) + off) as usize
+                };
+                let v0 = level(0);
+                let v1 = level(1);
+                v0 * range + v1
+            };
+            emit!(curidx, base, 2);
+            base += 2;
+        }
+    }
+    if base < n {
+        let rem = n - base;
         let mut curidx = 0usize;
-        for (j, &c) in chunk.iter().enumerate() {
+        for j in 0..rem {
             let m = round_quant(powers[base + j], scale).min(maxval);
+            let c = band[base + j];
             let level = if unsigned || c >= 0.0 { m } else { -m };
             curidx = curidx * range + (level + off) as usize;
         }
-        for _ in chunk.len()..dim {
+        for _ in rem..dim {
             curidx = curidx * range + off as usize;
         }
         if curidx >= size {
@@ -2698,7 +2769,7 @@ fn write_band_powers(
         if unsigned {
             for j in 0..dim {
                 if vecs[curidx * dim + j] != 0 {
-                    w.put(u32::from(chunk[j] < 0.0), 1);
+                    w.put(u32::from(band[base + j] < 0.0), 1);
                 }
             }
         }
@@ -2710,7 +2781,6 @@ fn write_band_powers(
                 }
             }
         }
-        base += dim;
     }
     Ok(())
 }
