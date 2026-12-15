@@ -1030,7 +1030,7 @@ impl Ctx<'_, '_> {
             let last_sym = tables::AC_SIZES[cs] as usize - 1;
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
-            let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
+            let esc59 = self.esc59;
             let mut last = false;
             while !last {
                 let (l, skip, value) = decode_ac_coeff(
@@ -1182,7 +1182,7 @@ impl Ctx<'_, '_> {
             let last_sym = tables::AC_SIZES[cs] as usize - 1;
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
-            let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
+            let esc59 = self.esc59;
             let mut i = 1i32;
             let mut last = false;
             while !last {
@@ -1359,7 +1359,7 @@ impl Ctx<'_, '_> {
         let last_sym = tables::AC_SIZES[cs] as usize - 1;
         let idx_dec = &tables::AC_INDEX_DECODE[cs];
         let last_decode = tables::AC_LAST_DECODE[cs] as usize;
-        let esc59 = self.hdr.pq < 8 || self.hdr.dquant.is_some();
+        let esc59 = self.esc59;
 
         match ttblk {
             t if t == tables::TT_8X8 as u32 => {

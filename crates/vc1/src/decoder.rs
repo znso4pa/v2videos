@@ -368,6 +368,12 @@ impl Decoder {
 
         let bits_used;
         {
+            let (ttmbf, mspel, quarter_sample, mv_table_index) = match (&hdr.p, &hdr.b) {
+                (Some(p), _) => (p.ttmbf, p.mspel, p.quarter_sample, p.mv_table_index),
+                (_, Some(b)) => (b.ttmbf, b.mspel, b.quarter_sample, b.mv_table_index),
+                _ => (true, false, false, 0),
+            };
+            let esc59 = hdr.pq < 8 || hdr.dquant.is_some();
             let mut ctx = Ctx {
                 seq: self.seq,
                 hdr: &hdr,
@@ -401,6 +407,11 @@ impl Decoder {
                 a_avail: false,
                 c_avail: false,
                 loop_filter: self.seq.loop_filter,
+                ttmbf,
+                mspel,
+                quarter_sample,
+                mv_table_index,
+                esc59,
             };
             match hdr.pict_type {
                 PictType::I => ctx.decode_i_blocks()?,
@@ -593,6 +604,13 @@ pub(crate) struct Ctx<'a, 'b> {
     pub a_avail: bool,
     pub c_avail: bool,
     pub loop_filter: bool,
+    /// 帧级不变量：每帧开头算一次，省得每个宏块/块重新 match 帧头。
+    pub ttmbf: bool,
+    pub mspel: bool,
+    pub quarter_sample: bool,
+    pub mv_table_index: u8,
+    /// ESC3 走表 59（`pq < 8 || dquant`）还是表 60。
+    pub esc59: bool,
 }
 
 impl Ctx<'_, '_> {
@@ -676,40 +694,24 @@ impl Ctx<'_, '_> {
     /// 本帧的 `ttmbf`（P 与 B 帧头里都有这一位；I 帧恒 `true`）。
     #[inline]
     pub(crate) fn ttmbf(&self) -> bool {
-        match (&self.hdr.p, &self.hdr.b) {
-            (Some(p), _) => p.ttmbf,
-            (_, Some(b)) => b.ttmbf,
-            _ => true,
-        }
+        self.ttmbf
     }
 
     /// 本帧的 `mspel`（P 与 B 帧头里都有这一位）。
     #[inline]
     pub(crate) fn mspel(&self) -> bool {
-        match (&self.hdr.p, &self.hdr.b) {
-            (Some(p), _) => p.mspel,
-            (_, Some(b)) => b.mspel,
-            _ => false,
-        }
+        self.mspel
     }
 
     /// 本帧的 `quarter_sample`（P 与 B 帧头里都有这一位）。
     #[inline]
     pub(crate) fn quarter_sample(&self) -> bool {
-        match (&self.hdr.p, &self.hdr.b) {
-            (Some(p), _) => p.quarter_sample,
-            (_, Some(b)) => b.quarter_sample,
-            _ => false,
-        }
+        self.quarter_sample
     }
 
     /// 本帧的 `mv_table_index`（P 与 B 帧头里都有这一位）。
     #[inline]
     pub(crate) fn mv_table_index(&self) -> u8 {
-        match (&self.hdr.p, &self.hdr.b) {
-            (Some(p), _) => p.mv_table_index,
-            (_, Some(b)) => b.mv_table_index,
-            _ => 0,
-        }
+        self.mv_table_index
     }
 }
