@@ -1365,10 +1365,18 @@ impl PState<'_> {
             //
             // 「这一块有没有系数」顺手在这个循环里记下 —— 它就是 `inter_cbp` 的那一位。
             // 单独再扫一遍 384 个系数（`iter().any`）是白跑的：这里每个系数都要过一遍。
-            for (k, v) in coef.iter().enumerate() {
-                let level = self.quant.quantize_ac::<false>(k, *v);
-                slot[k] = level;
-                nonzero |= level != 0;
+            if self.quant.mpeg {
+                for (k, (v, out)) in coef.iter().zip(slot.iter_mut()).enumerate() {
+                    let level = self.quant.quantize_mpeg::<false>(k, *v);
+                    *out = level;
+                    nonzero |= level != 0;
+                }
+            } else {
+                for (k, (v, out)) in coef.iter().zip(slot.iter_mut()).enumerate() {
+                    let level = self.quant.quantize_h263::<false>(k, *v);
+                    *out = level;
+                    nonzero |= level != 0;
+                }
             }
             if self.trellis {
                 trellis_levels(&self.quant, self.rl_inter, &coef, slot, self.quant.lambda());
@@ -1689,27 +1697,34 @@ impl Quant {
     /// 而 `sdiv` 一条要几十周期、这里每个 AC 系数都要走一次（实测占整条 `.mp4` 链路的 7.5%）。
     /// 除数在一帧里是常数（逐系数那两条各 64 个值），所以 `new` 里算一次倒数即可。
     /// **值与原式逐位相同** —— 见 `quantize_matches_division` 测试（与 `div_round` 对拍）。
+    /// H.263 平坦步长那一路（`quant_type = 0`）。
     #[inline(always)]
-    fn quantize_ac<const INTRA: bool>(&self, k: usize, f: i32) -> i32 {
+    fn quantize_h263<const INTRA: bool>(&self, _k: usize, f: i32) -> i32 {
         if f == 0 {
             return 0;
         }
-        if !self.mpeg {
-            // 与旧路逐位相同（原 `quantize_ac`）：先按 `a` 的符号取绝对值再还原。
-            let a = if f > 0 { f - self.qadd } else { f + self.qadd };
-            let m = if a >= 0 { a as u32 } else { (-(a as i64)) as u32 };
-            let n = m + (self.qmul as u32 / 2);
-            let q = (((n as u64) * (self.inv_qmul as u64)) >> 32) as i32;
-            let r = if a >= 0 { q } else { -q };
-            let v = if f > 0 { r.max(0) } else { r.min(0) };
-            // ⚠️ 这条**提前 return**，别漏了夹取（见下面 `lim` 的说明）。
-            let lim = if INTRA { 1023 } else { 2047 };
-            return v.clamp(-lim, lim);
-        }
+        // 与旧路逐位相同（原 `quantize_ac`）：先按 `a` 的符号取绝对值再还原。
+        let a = if f > 0 { f - self.qadd } else { f + self.qadd };
+        let m = if a >= 0 { a as u32 } else { (-(a as i64)) as u32 };
+        let n = m + (self.qmul as u32 / 2);
+        let q = (((n as u64) * (self.inv_qmul as u64)) >> 32) as i32;
+        let r = if a >= 0 { q } else { -q };
+        let v = if f > 0 { r.max(0) } else { r.min(0) };
+        // ⚠️ 这条**提前 return**，别漏了夹取（见下面 `lim` 的说明）。
+        let lim = if INTRA { 1023 } else { 2047 };
+        v.clamp(-lim, lim)
+    }
+
+    /// MPEG 逐系数矩阵那一路（`quant_type = 1`）。
+    ///
+    /// `f == 0` 不用单独早退：下面两条公式在 `f == 0` 时本来就算出 0，
+    /// 去掉这个分支后整个 64 系数循环是直通的（无分支）。
+    #[inline(always)]
+    fn quantize_mpeg<const INTRA: bool>(&self, k: usize, f: i32) -> i32 {
         let v = if INTRA {
             // 帧内：重建电平在 `step/16` 的整数倍上。偏置 = `INTRA_BIAS_EIGHTHS`/8 个步长
             // （`4` 就是四舍五入；写成 8 倍只是为了让更小的偏置也能取整数）。
-            let step = self.step(k, true);
+            let step = self.intra_step[k];
             let n = (f.unsigned_abs() as u64) * 128 + (INTRA_BIAS_EIGHTHS * step) as u64;
             ((n * self.intra_inv[k]) >> 48) as i32
         } else {
@@ -1741,6 +1756,17 @@ impl Quant {
         }
     }
 
+    #[cfg(test)]
+    #[inline(always)]
+    fn quantize_ac<const INTRA: bool>(&self, k: usize, f: i32) -> i32 {
+        if self.mpeg {
+            self.quantize_mpeg::<INTRA>(k, f)
+        } else {
+            self.quantize_h263::<INTRA>(k, f)
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn quantize(&self, k: usize, f: i32, intra: bool) -> i32 {
         if intra {
@@ -1830,8 +1856,14 @@ fn quantize_block(
 ) {
     let dc_scale = if n < 4 { y_dc_scale } else { c_dc_scale };
     coeff[0] = div_round(coeff[0], dc_scale);
-    for (k, c) in coeff.iter_mut().enumerate().skip(1) {
-        *c = quant.quantize(k, *c, true);
+    if quant.mpeg {
+        for (k, c) in coeff.iter_mut().enumerate().skip(1) {
+            *c = quant.quantize_mpeg::<true>(k, *c);
+        }
+    } else {
+        for (k, c) in coeff.iter_mut().enumerate().skip(1) {
+            *c = quant.quantize_h263::<true>(k, *c);
+        }
     }
 }
 
