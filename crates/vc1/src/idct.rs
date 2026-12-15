@@ -36,6 +36,12 @@ fn add_clip(dst: u8, v: i32) -> u8 {
 
 /// 8×8 逆变换（**就地**改 `block`；`block` 至少 64 项，步长固定 8）。
 pub fn inv_trans_8x8(block: &mut [i16]) {
+    let arr: &mut [i16; 64] = (&mut block[..64]).try_into().unwrap();
+    inv_trans_8x8_arr(arr);
+}
+
+/// 定长数组版 [`inv_trans_8x8`]：长度在类型里，省掉每次下标访问的边界检查。
+pub(crate) fn inv_trans_8x8_arr(block: &mut [i16; 64]) {
     let mut temp = [0i16; 64];
 
     // ---- 第一趟：列（源步长 8，落在 temp 的行上）----

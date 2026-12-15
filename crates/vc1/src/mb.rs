@@ -1397,7 +1397,7 @@ impl Ctx<'_, '_> {
                 if i == 1 {
                     idct::inv_trans_8x8_dc(dst, stride, &block, px, py);
                 } else {
-                    idct::inv_trans_8x8(&mut block);
+                    idct::inv_trans_8x8_arr(&mut block);
                     idct::add_pixels_clamped(&block, dst, stride, px, py);
                 }
             }
@@ -1554,7 +1554,7 @@ impl Ctx<'_, '_> {
     fn put_block(&mut self, mbx: usize, mby: usize, n: usize, mut b: [i16; 64], signed: bool) {
         // 按**值**收块：调用方拿到 `decode_intra_block` 的结果就不再用了，
         // 传引用会逼这里先 `*block` 拷 128 字节（每个块一次）。
-        idct::inv_trans_8x8(&mut b);
+        idct::inv_trans_8x8_arr(&mut b);
         let (plane, px, py) = self.block_origin(mbx, mby, n);
         let stride = self.plane_stride(plane);
         let dst = self.plane_mut(plane);
