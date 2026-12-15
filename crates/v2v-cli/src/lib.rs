@@ -3222,7 +3222,15 @@ fn convert_to_mp4(
 
     // **主线程下场编**（队列已经封口，跑完自然退出）。音频那两条线程一直在并行跑着，
     // 这里不用等它们 —— 等它们会白白空出一个核。
-    let main_res = work(&vrx, &otx);
+    //
+    // ⚠️ **只有 `nthreads > 1` 才能下场**：`nthreads == 1`（`--threads 1`，以及并行解码
+    // 时 `threads - n_dec == 1`）时那个唯一的 worker 用的是**跨 GOP 的持久编码器**
+    // （`keep = Some(...)`），而主线程如果也跑 `work` 就会**再建一个**持久编码器 ——
+    // 两个 encoder 抢同一个 GOP 队列，谁拿到哪批由调度决定：主线程那份 `frame_index`
+    // 从 0 起（VOP 的 `time_mod`/`time_incr` 与全局帧号对不上）、`mv_prev` 也是空的
+    // （首帧 ME 少一个时间预测起点）→ 产物不是逐字节确定、VOP 时间轴也不对。
+    // （`nthreads > 1` 时每个 GOP 本来就是全新编码器，主线程帮忙是安全且确定的。）
+    let main_res = if nthreads > 1 { work(&vrx, &otx) } else { Ok(()) };
     drop(otx);
 
     // 解码线程退出 → 它的 `tx_pcm` 随之 drop → 编码线程收完尾巴后自然退出。

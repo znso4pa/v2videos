@@ -397,3 +397,105 @@ fn repeated_runs_in_one_process_stay_identical() {
         assert_same(&want, &read(&out), &format!("第 {i} 次重跑"));
     }
 }
+
+/// `.mp4` + `--threads 1`：**跨 GOP 的 VOP 头时间必须连续**（同一个 encoder 编到底）。
+///
+/// 这条钉的是一个实测踩过的并发 bug：`nthreads == 1` 时唯一的 worker 用**跨 GOP 的持久
+/// 编码器**（`keep = Some(...)`），可主线程解码完**也跑 `work`** → 又建了一个持久编码器，
+/// 两个 encoder 抢同一个 GOP 队列。被主线程拿到的那批用第二个 encoder 编：它的
+/// `frame_index` 从 0 起，于是那段 GOP 的 VOP `time_mod` 重新从 0 数（与全局帧号对不上），
+/// 产物还会随调度变、不是逐字节确定。
+///
+/// 判据直接落在「出问题的那个东西」上：把 `.mp4` 的 mdat 抠出来，逐个读 VOP 头的
+/// `time_mod`，必须等于「全局帧号 % fps」。源不带音频（mdat 里只有视频样本，扫 startcode
+/// 不会混进音频字节）。
+#[test]
+fn mp4_threads1_vop_time_is_continuous_across_gops() {
+    // 源：4×GOP 帧、无音频（只有视频样本）。帧间隔 40ms → 25fps（fps_from_timestamps）。
+    let n = 24usize;
+    let d = temp_dir("mp4tm");
+    let src = d.join("src.wmv");
+    {
+        let mut enc = Encoder::new(EncoderConfig {
+            qscale: 6,
+            keyframe_interval: GOP,
+            ..Default::default()
+        });
+        let mut m = AsfMuxer::with_audio(
+            VideoStreamInfo {
+                width: W,
+                height: H,
+                fourcc: MP43,
+            },
+            None,
+        );
+        for i in 0..n {
+            let data = enc.encode_frame(&frame(i)).expect("编码");
+            m.write_video(&data, i % GOP == 0, (i * 40) as u32)
+                .expect("写视频");
+        }
+        std::fs::write(&src, m.finish()).expect("落盘");
+    }
+
+    let out = d.join("out.mp4");
+    convert_once(
+        &src,
+        &out,
+        &ConvertOptions {
+            qscale: 6,
+            format: OutputFormat::Mp4,
+            keyframe_interval: GOP,
+            verify: false,
+            threads: 1,
+            ..Default::default()
+        },
+    );
+
+    // 抠 mdat 主体。
+    let data = read(&out);
+    let pos = data.windows(4).position(|w| w == b"mdat").expect("没有 mdat");
+    let size = u32::from_be_bytes(data[pos - 4..pos].try_into().unwrap()) as usize;
+    let es = &data[pos + 4..pos - 4 + size];
+
+    // 扫 VOP startcode（00 00 01 B6），解 VOP 头的 `time_mod`。
+    // 帧率 25 → time_increment_bits = log2(24)+1 = 5。
+    const TIB: u32 = 5;
+    let mut mods: Vec<u32> = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= es.len() {
+        if es[p] == 0 && es[p + 1] == 0 && es[p + 2] == 1 && es[p + 3] == 0xB6 {
+            let mut bitpos = (p + 4) * 8;
+            let bit = |bp: usize| -> u32 {
+                ((es[bp / 8] >> (7 - (bp % 8))) & 1) as u32
+            };
+            bitpos += 2; // vop_coding_type
+            while bit(bitpos) == 1 {
+                bitpos += 1; // modulo_time_base 的 1 串
+            }
+            bitpos += 1; // 结束位
+            assert_eq!(bit(bitpos), 1, "marker 位应为 1");
+            bitpos += 1;
+            let mut tm = 0u32;
+            for _ in 0..TIB {
+                tm = (tm << 1) | bit(bitpos);
+                bitpos += 1;
+            }
+            mods.push(tm);
+            p = pos_hint(p + 4);
+            continue;
+        }
+        p += 1;
+    }
+    fn pos_hint(x: usize) -> usize {
+        x
+    }
+    assert_eq!(mods.len(), n, "VOP 数不对（{} vs {n}）", mods.len());
+    for (i, tm) in mods.iter().enumerate() {
+        assert_eq!(
+            *tm,
+            (i as u32) % 25,
+            "第 {i} 帧 VOP time_mod={tm}，应为 {}（全局帧号）—— 跨 GOP 的 encoder 被换成新的了？",
+            (i as u32) % 25
+        );
+    }
+}
