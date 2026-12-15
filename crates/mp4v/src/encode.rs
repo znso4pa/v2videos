@@ -2165,20 +2165,49 @@ fn write_ac<S: Sink>(
     let mut have = false;
     let mut pending = (0usize, 0i32);
     let mut run = 0usize;
-    for i in start..64 {
-        // `& 63`：扫描表里的值本来就都 < 64，掩一下只是为了让 LLVM **证得出**这个下标
-        // 安全 —— 否则每个系数一次边界检查（三个走位一趟、每宏块 192 次）。
-        let level = block[(scan[i] as usize) & 63];
+    macro_rules! emit {
+        ($level:expr) => {{
+            let level = $level;
+            if have {
+                write_rl(w, rl, false, pending.0, pending.1)?;
+            }
+            pending = (run, level);
+            have = true;
+            run = 0;
+        }};
+    }
+    let mut i = start;
+    // 稀疏块整块只有一两个非零系数：一次看 8 个位置，全零就整段跳过去
+    // （少 8 倍的分支与计数）。有非零时再逐位处理，顺序与原来完全相同。
+    while i + 8 <= 64 {
+        let sc = &scan[i..i + 8];
+        let mut levels = [0i32; 8];
+        let mut or = 0i32;
+        for (dst, &si) in levels.iter_mut().zip(sc) {
+            let level = block[(si as usize) & 63];
+            *dst = level;
+            or |= level;
+        }
+        if or == 0 {
+            run += 8;
+        } else {
+            for level in levels {
+                if level == 0 {
+                    run += 1;
+                } else {
+                    emit!(level);
+                }
+            }
+        }
+        i += 8;
+    }
+    for &si in &scan[i..64] {
+        let level = block[(si as usize) & 63];
         if level == 0 {
             run += 1;
-            continue;
+        } else {
+            emit!(level);
         }
-        if have {
-            write_rl(w, rl, false, pending.0, pending.1)?;
-        }
-        pending = (run, level);
-        have = true;
-        run = 0;
     }
     if have {
         write_rl(w, rl, true, pending.0, pending.1)?;
