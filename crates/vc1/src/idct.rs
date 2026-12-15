@@ -100,8 +100,9 @@ pub fn inv_trans_8x8_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
     dc = (3 * dc + 1) >> 1;
     dc = (3 * dc + 16) >> 5;
     for r in 0..8usize {
-        for c in 0..8usize {
-            dst[(y + r) * stride + x + c] = add_clip(dst[(y + r) * stride + x + c], dc);
+        let off = (y + r) * stride + x;
+        for d in &mut dst[off..off + 8] {
+            *d = add_clip(*d, dc);
         }
     }
 }
@@ -153,8 +154,9 @@ pub fn inv_trans_8x4_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
     dc = (3 * dc + 1) >> 1;
     dc = (17 * dc + 64) >> 7;
     for r in 0..4usize {
-        for c in 0..8usize {
-            dst[(y + r) * stride + x + c] = add_clip(dst[(y + r) * stride + x + c], dc);
+        let off = (y + r) * stride + x;
+        for d in &mut dst[off..off + 8] {
+            *d = add_clip(*d, dc);
         }
     }
 }
@@ -206,8 +208,9 @@ pub fn inv_trans_4x8_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
     dc = (17 * dc + 4) >> 3;
     dc = (12 * dc + 64) >> 7;
     for r in 0..8usize {
-        for c in 0..4usize {
-            dst[(y + r) * stride + x + c] = add_clip(dst[(y + r) * stride + x + c], dc);
+        let off = (y + r) * stride + x;
+        for d in &mut dst[off..off + 4] {
+            *d = add_clip(*d, dc);
         }
     }
 }
@@ -244,8 +247,9 @@ pub fn inv_trans_4x4_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
     dc = (17 * dc + 4) >> 3;
     dc = (17 * dc + 64) >> 7;
     for r in 0..4usize {
-        for c in 0..4usize {
-            dst[(y + r) * stride + x + c] = add_clip(dst[(y + r) * stride + x + c], dc);
+        let off = (y + r) * stride + x;
+        for d in &mut dst[off..off + 4] {
+            *d = add_clip(*d, dc);
         }
     }
 }
