@@ -30,6 +30,10 @@ const BUF: usize = 24;
 #[doc(hidden)]
 pub const BUF_STRIDE: usize = BUF;
 
+/// 色度只需 9×9（8×8 双线性 + 1 行 1 列抽头），单独用更窄的行距。
+const CHROMA_BUF_STRIDE: usize = 9;
+const CHROMA_BUF: usize = CHROMA_BUF_STRIDE * CHROMA_BUF_STRIDE;
+
 /// `vc1_mspel_filter()`：单向插值（`stride` 是跨过边缘的方向）。
 fn mspel_filter(src: &[u8], off: isize, stride: isize, mode: u32, r: i32) -> i32 {
     let s = |k: isize| src[(off + k * stride) as usize] as i32;
@@ -262,6 +266,7 @@ fn chroma_mc(
     dy: usize,
     src: &[u8],
     base: usize,
+    bstride: usize,
     x: i32,
     y: i32,
     rnd: bool,
@@ -273,16 +278,16 @@ fn chroma_mc(
     let bias = if rnd { 32 - 4 } else { 32 };
     #[cfg(target_arch = "aarch64")]
     {
-        crate::neon::chroma_mc8(dst, dstride, dx, dy, src, base, a, b, c, d, bias as u32);
+        crate::neon::chroma_mc8_strided(dst, dstride, dx, dy, src, base, bstride, a, b, c, d, bias as u32);
     }
     #[cfg(not(target_arch = "aarch64"))]
     for j in 0..8usize {
         for i in 0..8usize {
-            let o = base + j * BUF_STRIDE + i;
+            let o = base + j * bstride + i;
             let s = a * src[o] as i32
                 + b * src[o + 1] as i32
-                + c * src[o + BUF_STRIDE] as i32
-                + d * src[o + BUF_STRIDE + 1] as i32;
+                + c * src[o + bstride] as i32
+                + d * src[o + bstride + 1] as i32;
             dst[(dy + j) * dstride + dx + i] = ((s + bias) >> 6) as u8;
         }
     }
@@ -315,7 +320,7 @@ impl Ctx<'_, '_> {
     /// 渐进式下退化成「按行的奇偶交替」，但交替这件事本身是语义的一部分，不能省。
     ///
     /// `dir` 选哪一组表：0 = 前向参考（`last_*`），1 = 后向参考（`next_*`）。
-    fn apply_ic(&self, dir: usize, plane: usize, buf: &mut [u8], k: usize, row_parity: i32) {
+    fn apply_ic(&self, dir: usize, plane: usize, buf: &mut [u8], k: usize, row_parity: i32, bstride: usize) {
         let (lut0, lut1) = match (dir, plane == 0) {
             (0, true) => (&self.luts.last_y[0], &self.luts.last_y[1]),
             (0, false) => (&self.luts.last_uv[0], &self.luts.last_uv[1]),
@@ -331,7 +336,7 @@ impl Ctx<'_, '_> {
             };
             for i in 0..k {
                 // ⚠️ 与 `load_ref` **同一套下标**（缓冲的 (0,0) = 参考帧的 (src_x-pad, src_y-pad)）。
-                let o = j * BUF_STRIDE + i;
+                let o = j * bstride + i;
                 buf[o] = lut[buf[o] as usize];
             }
         }
@@ -351,6 +356,7 @@ impl Ctx<'_, '_> {
         src_y: i32,
         k: usize,
         pad: usize,
+        bstride: usize,
         buf: &mut [u8],
     ) {
         let data = self.ref_plane(dir, plane);
@@ -372,7 +378,7 @@ impl Ctx<'_, '_> {
                     for j in 0..$n {
                         copy_row_k::<$n>(
                             buf,
-                            j * BUF_STRIDE,
+                            j * bstride,
                             data,
                             (y0 + j) * stride + x0,
                         );
@@ -389,7 +395,7 @@ impl Ctx<'_, '_> {
             }
             for j in 0..k {
                 for i in 0..k {
-                    buf[j * BUF_STRIDE + i] = data[(y0 + j) * stride + x0 + i];
+                    buf[j * bstride + i] = data[(y0 + j) * stride + x0 + i];
                 }
             }
             return;
@@ -399,7 +405,7 @@ impl Ctx<'_, '_> {
             let sy = (y0 + j as i32).clamp(0, h as i32 - 1) as usize;
             for i in 0..k {
                 let sx = (x0 + i as i32).clamp(0, w as i32 - 1) as usize;
-                buf[j * BUF_STRIDE + i] = data[sy * stride + sx];
+                buf[j * bstride + i] = data[sy * stride + sx];
             }
         }
     }
@@ -582,7 +588,6 @@ impl Ctx<'_, '_> {
         uvsrc_x = uvsrc_x.clamp(-8, (self.mb_width * 8) as i32);
         uvsrc_y = uvsrc_y.clamp(-8, (self.mb_height * 8) as i32);
 
-        let mut buf = [0u8; BUF * BUF];
         let rnd = self.hdr.rnd as i32;
         let rnd_bit = self.hdr.rnd;
         // ---- 快路 2：整像素 MV（非零方向）⇒ 亮度同样不经本地缓冲 ----
@@ -590,10 +595,11 @@ impl Ctx<'_, '_> {
         // 上面那条只管 `mv == (0, 0)`；这里把同一个理由推广到任意整像素 MV。
         // 色度不走这条（它的 MV 是 `(mx + (mx&3==3)) >> 1`，整像素亮度照样可能出半像素色度）。
         if !self.try_integer_luma(dir, dx, dy, mx, my, avg) {
+            let mut buf = [0u8; BUF * BUF];
             let k = 17 + 2 * mspel;
-            self.load_ref(dir, 0, src_x, src_y, k, mspel, &mut buf);
+            self.load_ref(dir, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
             if use_ic {
-                self.apply_ic(dir, 0, &mut buf, k, src_y - mspel as i32);
+                self.apply_ic(dir, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
             }
             let base = mspel * BUF_STRIDE + mspel;
             let dxy_mspel = (((my & 3) << 2) | (mx & 3)) as usize;
@@ -651,17 +657,18 @@ impl Ctx<'_, '_> {
         // 色度：永远是「四分之一像素双线性」。
         let cdx_q = uvmx & 3;
         let cdy_q = uvmy & 3;
-        let mut bufv = [0u8; BUF * BUF];
-        self.load_ref(dir, 1, uvsrc_x, uvsrc_y, 9, 0, &mut buf);
-        self.load_ref(dir, 2, uvsrc_x, uvsrc_y, 9, 0, &mut bufv);
+        let mut bufu = [0u8; CHROMA_BUF];
+        let mut bufv = [0u8; CHROMA_BUF];
+        self.load_ref(dir, 1, uvsrc_x, uvsrc_y, 9, 0, CHROMA_BUF_STRIDE, &mut bufu);
+        self.load_ref(dir, 2, uvsrc_x, uvsrc_y, 9, 0, CHROMA_BUF_STRIDE, &mut bufv);
         if use_ic {
-            self.apply_ic(dir, 1, &mut buf, 9, uvsrc_y);
-            self.apply_ic(dir, 2, &mut bufv, 9, uvsrc_y);
+            self.apply_ic(dir, 1, &mut bufu, 9, uvsrc_y, CHROMA_BUF_STRIDE);
+            self.apply_ic(dir, 2, &mut bufv, 9, uvsrc_y, CHROMA_BUF_STRIDE);
         }
-        for (plane, b) in [(1usize, &buf), (2usize, &bufv)] {
+        for (plane, b) in [(1usize, &bufu), (2usize, &bufv)] {
             if avg {
                 let mut tmp = [0u8; 8 * 8];
-                chroma_mc(&mut tmp, 8, 0, 0, b, 0, cdx_q << 1, cdy_q << 1, rnd_bit);
+                chroma_mc(&mut tmp, 8, 0, 0, b, 0, CHROMA_BUF_STRIDE, cdx_q << 1, cdy_q << 1, rnd_bit);
                 let dst = self.plane_mut(plane);
                 for j in 0..8 {
                     for i in 0..8 {
@@ -671,7 +678,7 @@ impl Ctx<'_, '_> {
                 }
             } else {
                 let dst = self.plane_mut(plane);
-                chroma_mc(dst, cstride, cdx, cdy, b, 0, cdx_q << 1, cdy_q << 1, rnd_bit);
+                chroma_mc(dst, cstride, cdx, cdy, b, 0, CHROMA_BUF_STRIDE, cdx_q << 1, cdy_q << 1, rnd_bit);
             }
         }
     }
@@ -703,9 +710,9 @@ impl Ctx<'_, '_> {
         src_y = src_y.clamp(-16, (self.mb_height * 16) as i32);
         let mut buf = [0u8; BUF * BUF];
         let k = 9 + 2 * mspel;
-        self.load_ref(0, 0, src_x, src_y, k, mspel, &mut buf);
+        self.load_ref(0, 0, src_x, src_y, k, mspel, BUF_STRIDE, &mut buf);
         if self.use_ic {
-            self.apply_ic(0, 0, &mut buf, k, src_y - mspel as i32);
+            self.apply_ic(0, 0, &mut buf, k, src_y - mspel as i32, BUF_STRIDE);
         }
         let base = mspel * BUF_STRIDE + mspel;
         let stride = self.plane_stride(0);
@@ -817,13 +824,13 @@ impl Ctx<'_, '_> {
         let mut uvsrc_y = mby as i32 * 8 + (uvmy >> 2);
         uvsrc_x = uvsrc_x.clamp(-8, (self.mb_width * 8) as i32);
         uvsrc_y = uvsrc_y.clamp(-8, (self.mb_height * 8) as i32);
-        let mut buf = [0u8; BUF * BUF];
-        let mut bufv = [0u8; BUF * BUF];
-        self.load_ref(0, 1, uvsrc_x, uvsrc_y, 9, 0, &mut buf);
-        self.load_ref(0, 2, uvsrc_x, uvsrc_y, 9, 0, &mut bufv);
+        let mut bufu = [0u8; CHROMA_BUF];
+        let mut bufv = [0u8; CHROMA_BUF];
+        self.load_ref(0, 1, uvsrc_x, uvsrc_y, 9, 0, CHROMA_BUF_STRIDE, &mut bufu);
+        self.load_ref(0, 2, uvsrc_x, uvsrc_y, 9, 0, CHROMA_BUF_STRIDE, &mut bufv);
         if self.use_ic {
-            self.apply_ic(0, 1, &mut buf, 9, uvsrc_y);
-            self.apply_ic(0, 2, &mut bufv, 9, uvsrc_y);
+            self.apply_ic(0, 1, &mut bufu, 9, uvsrc_y, CHROMA_BUF_STRIDE);
+            self.apply_ic(0, 2, &mut bufv, 9, uvsrc_y, CHROMA_BUF_STRIDE);
         }
         let cstride = self.plane_stride(1);
         let (dx, dy) = (mbx * 8, mby * 8);
@@ -831,9 +838,9 @@ impl Ctx<'_, '_> {
         let rnd_bit = self.hdr.rnd;
         {
             let dst = self.plane_mut(1);
-            chroma_mc(dst, cstride, dx, dy, &buf, 0, cx, cy, rnd_bit);
+            chroma_mc(dst, cstride, dx, dy, &bufu, 0, CHROMA_BUF_STRIDE, cx, cy, rnd_bit);
         }
         let dst = self.plane_mut(2);
-        chroma_mc(dst, cstride, dx, dy, &bufv, 0, cx, cy, rnd_bit);
+        chroma_mc(dst, cstride, dx, dy, &bufv, 0, CHROMA_BUF_STRIDE, cx, cy, rnd_bit);
     }
 }

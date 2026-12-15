@@ -367,14 +367,47 @@ pub fn chroma_mc8(
     d: i32,
     bias: u32,
 ) {
+    chroma_mc8_strided(
+        dst,
+        dstride,
+        dx,
+        dy,
+        src,
+        base,
+        BUF_STRIDE,
+        a,
+        b,
+        c,
+        d,
+        bias,
+    );
+}
+
+/// 同 [`chroma_mc8`]，但源缓冲行距由调用方给（色度用更窄的 9×9 缓冲）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn chroma_mc8_strided(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    base: usize,
+    bstride: usize,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    bias: u32,
+) {
     unsafe {
         use std::arch::aarch64::*;
         for j in 0..8usize {
-            let o = base + j * BUF_STRIDE;
+            let o = base + j * bstride;
             let p0 = vld1_u8(src.as_ptr().add(o));
             let p1 = vld1_u8(src.as_ptr().add(o + 1));
-            let p2 = vld1_u8(src.as_ptr().add(o + BUF_STRIDE));
-            let p3 = vld1_u8(src.as_ptr().add(o + BUF_STRIDE + 1));
+            let p2 = vld1_u8(src.as_ptr().add(o + bstride));
+            let p3 = vld1_u8(src.as_ptr().add(o + bstride + 1));
             let mut acc = vmull_u8(p0, vdup_n_u8(a as u8));
             acc = vmlal_u8(acc, p1, vdup_n_u8(b as u8));
             acc = vmlal_u8(acc, p2, vdup_n_u8(c as u8));
