@@ -812,7 +812,7 @@ struct IntraPlan {
     /// 不再存一份 6×256B 的 `work`。
     nb: [AcVal; 6],
     dirs: [u8; 6],
-    scan: [&'static [u8; 64]; 6],
+    scan: [u8; 6],
     /// 该扫描序下由最后一个非零系数决定的 cbp。
     cbp: usize,
     /// 这条变体一共多少位（含宏块头）。
@@ -827,7 +827,7 @@ impl IntraPlan {
             dc_diff: [0; 6],
             nb: [[0; 16]; 6],
             dirs: [0; 6],
-            scan: [&ZIGZAG; 6],
+            scan: [SCAN_ZIGZAG; 6],
             cbp: 0,
             bits: 0,
             ac_pred: false,
@@ -896,13 +896,16 @@ fn plan_intra(
 
         // ---- 4. 两条变体各数一遍（不写位流）----
         write_dc(&mut plain, plan.dc_diff[n], n < 4)?;
-        nz_plain[n] = write_ac(&mut plain, rl_intra, &plan.blocks[n], &ZIGZAG, true)?;
+        nz_plain[n] = write_ac::<SCAN_ZIGZAG, true, _>(&mut plain, rl_intra, &plan.blocks[n])?;
         if use_ac_pred {
             // 预测后只差首行/首列 14 个值：就地改、数完再加回来，省掉每块 256B 拷贝。
             apply_ac_pred(&mut plan.blocks[n], &nb, d);
-            let scan = if d == 0 { &tables::V_SCAN } else { &tables::H_SCAN };
             write_dc(&mut with_pred, plan.dc_diff[n], n < 4)?;
-            nz_pred[n] = write_ac(&mut with_pred, rl_intra, &plan.blocks[n], scan, true)?;
+            nz_pred[n] = if d == 0 {
+                write_ac::<SCAN_V, true, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
+            } else {
+                write_ac::<SCAN_H, true, _>(&mut with_pred, rl_intra, &plan.blocks[n])?
+            };
             if d == 0 {
                 for i in 1..8 {
                     plan.blocks[n][i * 8] += i32::from(nb[i]);
@@ -953,11 +956,11 @@ fn plan_intra(
     let ac_pred = use_ac_pred && total_pred < total_plain;
     for n in 0..6 {
         plan.scan[n] = if !ac_pred {
-            &ZIGZAG
+            SCAN_ZIGZAG
         } else if dir[n] == 0 {
-            &tables::V_SCAN
+            SCAN_V
         } else {
-            &tables::H_SCAN
+            SCAN_H
         };
     }
     plan.ac_pred = ac_pred;
@@ -979,9 +982,13 @@ fn write_intra_plan<S: Sink>(
         if plan.ac_pred {
             let mut b = plan.blocks[n];
             apply_ac_pred(&mut b, &plan.nb[n], usize::from(plan.dirs[n]));
-            write_ac(w, rl_intra, &b, plan.scan[n], true)?;
+            match plan.scan[n] {
+                SCAN_ZIGZAG => write_ac::<SCAN_ZIGZAG, true, _>(w, rl_intra, &b)?,
+                SCAN_V => write_ac::<SCAN_V, true, _>(w, rl_intra, &b)?,
+                _ => write_ac::<SCAN_H, true, _>(w, rl_intra, &b)?,
+            };
         } else {
-            write_ac(w, rl_intra, &plan.blocks[n], plan.scan[n], true)?;
+            write_ac::<SCAN_ZIGZAG, true, _>(w, rl_intra, &plan.blocks[n])?;
         }
     }
     Ok(())
@@ -1007,7 +1014,7 @@ fn write_inter_mb<S: Sink>(
     // 不用再扫一遍 64 个位置。
     for (n, b) in blocks.iter().enumerate() {
         if cbp & (1 << (5 - n)) != 0 {
-            write_ac(w, rl_inter, b, &ZIGZAG, false)?;
+            write_ac::<SCAN_ZIGZAG, false, _>(w, rl_inter, b)?;
         }
     }
     Ok(())
@@ -2169,14 +2176,25 @@ fn store_ac_val(ac: &mut AcGrid, n: usize, cell: (usize, usize), block: &[i32; 6
 /// 与 MP43 的 `write_ac` **不是一回事**：MP43 的三种 escape 含义不同
 /// （第一 escape 补 level、第二 escape 补 run、第三 escape 明文 1+6+8 位）。
 /// 进程第一次编码时按原码表选好最短码字。写位流与 trellis 读同一份结果。
-fn write_ac<S: Sink>(
+const SCAN_ZIGZAG: u8 = 0;
+const SCAN_V: u8 = 1;
+const SCAN_H: u8 = 2;
+
+#[inline(always)]
+fn scan_at<const K: u8>(i: usize) -> usize {
+    match K {
+        SCAN_ZIGZAG => ZIGZAG[i] as usize,
+        SCAN_V => tables::V_SCAN[i] as usize,
+        _ => tables::H_SCAN[i] as usize,
+    }
+}
+
+fn write_ac<const K: u8, const INTRA: bool, S: Sink>(
     w: &mut S,
     rl: &EncodeRl,
     block: &[i32; 64],
-    scan: &[u8; 64],
-    intra: bool,
 ) -> Result<bool> {
-    let start = if intra { 1 } else { 0 };
+    let start = if INTRA { 1 } else { 0 };
     // ⚠️ **先判空再走**。实测（1080p、q=6、200 帧）平均**每个块只有 0.2 个非零系数** ——
     // 也就是说 90% 以上的块整块是 0，而下面那趟循环照样要摸 64 个位置。一个块走 64 步
     // 只为了确认「什么都没有」，是这条链上最贵的一件蠢事（`write_ac` 占 19%）。
@@ -2202,11 +2220,10 @@ fn write_ac<S: Sink>(
     // 稀疏块整块只有一两个非零系数：一次看 8 个位置，全零就整段跳过去
     // （少 8 倍的分支与计数）。有非零时再逐位处理，顺序与原来完全相同。
     while i + 8 <= 64 {
-        let sc = &scan[i..i + 8];
         let mut levels = [0i32; 8];
         let mut or = 0i32;
-        for (dst, &si) in levels.iter_mut().zip(sc) {
-            let level = block[(si as usize) & 63];
+        for (j, dst) in levels.iter_mut().enumerate() {
+            let level = block[scan_at::<K>(i + j)];
             *dst = level;
             or |= level;
         }
@@ -2223,8 +2240,8 @@ fn write_ac<S: Sink>(
         }
         i += 8;
     }
-    for &si in &scan[i..64] {
-        let level = block[(si as usize) & 63];
+    for j in i..64 {
+        let level = block[scan_at::<K>(j)];
         if level == 0 {
             run += 1;
         } else {
@@ -2748,15 +2765,31 @@ mod tests {
             let intra = case % 2 == 0;
             let rl = if intra { rl_intra } else { rl_inter };
             let scan = match case % 6 {
-                0 | 1 => &ZIGZAG,
-                2 | 3 => &tables::V_SCAN,
-                _ => &tables::H_SCAN,
+                0 | 1 => SCAN_ZIGZAG,
+                2 | 3 => SCAN_V,
+                _ => SCAN_H,
             };
 
             let mut count = BitCount(0);
-            write_ac(&mut count, rl, &block, scan, intra).unwrap();
+            match (scan, intra) {
+                (SCAN_ZIGZAG, true) => write_ac::<SCAN_ZIGZAG, true, _>(&mut count, rl, &block),
+                (SCAN_ZIGZAG, false) => write_ac::<SCAN_ZIGZAG, false, _>(&mut count, rl, &block),
+                (SCAN_V, true) => write_ac::<SCAN_V, true, _>(&mut count, rl, &block),
+                (SCAN_V, false) => write_ac::<SCAN_V, false, _>(&mut count, rl, &block),
+                (_, true) => write_ac::<SCAN_H, true, _>(&mut count, rl, &block),
+                (_, false) => write_ac::<SCAN_H, false, _>(&mut count, rl, &block),
+            }
+            .unwrap();
             let mut w = BitWriter::new();
-            write_ac(&mut w, rl, &block, scan, intra).unwrap();
+            match (scan, intra) {
+                (SCAN_ZIGZAG, true) => write_ac::<SCAN_ZIGZAG, true, _>(&mut w, rl, &block),
+                (SCAN_ZIGZAG, false) => write_ac::<SCAN_ZIGZAG, false, _>(&mut w, rl, &block),
+                (SCAN_V, true) => write_ac::<SCAN_V, true, _>(&mut w, rl, &block),
+                (SCAN_V, false) => write_ac::<SCAN_V, false, _>(&mut w, rl, &block),
+                (_, true) => write_ac::<SCAN_H, true, _>(&mut w, rl, &block),
+                (_, false) => write_ac::<SCAN_H, false, _>(&mut w, rl, &block),
+            }
+            .unwrap();
             assert_eq!(
                 count.0 as usize,
                 w.bit_pos(),
