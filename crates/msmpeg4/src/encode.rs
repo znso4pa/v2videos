@@ -248,7 +248,7 @@ impl Encoder {
                     let luma = n < 4;
                     let dc_div = if luma { &y_dc_div } else { &c_dc_div };
                     let c = &coeffs[base + n];
-                    let mut blk = [0i32; 64];
+                    let blk = &mut qb[n];
                     // DC 单独：level = round(F(0,0) / dc_scale)
                     blk[0] = dc_div.div_pos(c[0]);
                     // AC：反量化是 `level*qmul ± qadd`，反过来取最接近的那个 level
@@ -261,7 +261,6 @@ impl Encoder {
                             has_ac = true;
                         }
                     }
-                    qb[n] = blk;
                     // cbp 的 bit n = 这个块**有 AC**（DC 无论如何都要传）
                     if has_ac {
                         cbp |= 1 << (5 - n);
@@ -542,13 +541,13 @@ impl Encoder {
                         }
                     }
                     // 残差全零的块：DCT 与量化都给全零系数，直接跳过两趟。
-                    // `qb[n]` 初值就是零，`clamped`/`max_coef`/cbp 都不受影响。
+                    // 该块 cbp 位保持 0，`qb[n]` 不会被位流或重建读取。
                     if diff_or == 0 {
                         continue;
                     }
                     let mut coef = [0i32; 64];
                     fdct_i(&res, 8, &mut coef);
-                    let mut blk = [0i32; 64];
+                    let blk = &mut qb[n];
                     let mut has = false;
                     for k in 0..64usize {
                         let l_raw = ac_quant.quantize(coef[k]);
@@ -564,7 +563,6 @@ impl Encoder {
                             has = true;
                         }
                     }
-                    qb[n] = blk;
                     // 帧间的 cbp：**有任何系数**（含 DC）就置位 —— 帧间没有单独的 DC 一趟
                     if has {
                         cbp |= 1 << (5 - n);
@@ -604,8 +602,7 @@ impl Encoder {
 
                 // ---- 帧内路径：原始像素（不是残差）→ fdct → 量化 ----
                 //
-                // 只有真的去试帧内时才建 `qb_intra`（绝大多数宏块不试，省每宏块
-                // 1.5KB 的清零）；试赢了就地重建并 `continue`，不走帧间路径。
+                // 试赢了就地重建并 `continue`，不走帧间路径。
                 if inter_len > intra_floor {
                     let mut cbp_intra = 0u32;
                     for n in 0..6usize {
@@ -614,7 +611,7 @@ impl Encoder {
                         let (plane, stride, px, py) = block_at(y, u, v, pw, mbx, mby, n);
                         let mut coef = [0i32; 64];
                         fdct(&plane[py * stride + px..], stride, &mut coef);
-                        let mut blk = [0i32; 64];
+                        let blk = &mut qb_intra[n];
                         blk[0] = dc_div.div_pos(coef[0]);
                         let mut has_ac = false;
                         for k in 1..64usize {
@@ -631,7 +628,6 @@ impl Encoder {
                                 has_ac = true;
                             }
                         }
-                        qb_intra[n] = blk;
                         // 帧内的 cbp bit 只表示「有 AC」（DC 无论如何都要传）
                         if has_ac {
                             cbp_intra |= 1 << (5 - n);
