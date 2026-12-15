@@ -575,7 +575,10 @@ impl Encoder {
                 wtr.put(code, len);
                 mv_tab.write(&mut wtr, mv.0 - pred.0, mv.1 - pred.1)?;
                 for n in 0..6usize {
-                    write_ac(&mut wtr, rl_inter, &qb[n], false, 1);
+                    // cbp 位没置 = 该块全零系数（`write_ac` 扫完也会直接返回）。
+                    if cbp & (1 << (5 - n)) != 0 {
+                        write_ac(&mut wtr, rl_inter, &qb[n], false, 1);
+                    }
                 }
                 let inter_len = wtr.bit_pos() - inter_base;
 
