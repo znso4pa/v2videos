@@ -141,16 +141,23 @@ pub fn inv_trans_8x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
         block[d(6)] = ((t6 - u2) >> 3) as i16;
         block[d(7)] = ((t5 - u1) >> 3) as i16;
     }
-    // 第二趟：8 列 × 4 行（步长 8），落在像素上
+    // 第二趟：8 列 × 4 行（步长 8），先攒成行主序再按行写回像素。
+    let mut out = [[0i32; 8]; 4];
     for i in 0..8usize {
         let s = |k: usize| i32::from(block[k * 8 + i]);
         let (t1, t2) = (17 * (s(0) + s(2)) + 64, 17 * (s(0) - s(2)) + 64);
         let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
-        let base = y * stride + x + i;
-        dst[base] = add_clip(dst[base], (t1 + t3) >> 7);
-        dst[base + stride] = add_clip(dst[base + stride], (t2 - t4) >> 7);
-        dst[base + 2 * stride] = add_clip(dst[base + 2 * stride], (t2 + t4) >> 7);
-        dst[base + 3 * stride] = add_clip(dst[base + 3 * stride], (t1 - t3) >> 7);
+        out[0][i] = (t1 + t3) >> 7;
+        out[1][i] = (t2 - t4) >> 7;
+        out[2][i] = (t2 + t4) >> 7;
+        out[3][i] = (t1 - t3) >> 7;
+    }
+    for r in 0..4usize {
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 8];
+        for (d, &v) in row.iter_mut().zip(out[r].iter()) {
+            *d = add_clip(*d, v);
+        }
     }
 }
 
@@ -180,7 +187,8 @@ pub fn inv_trans_4x8(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
         block[d(2)] = ((t2 + t4) >> 3) as i16;
         block[d(3)] = ((t1 - t3) >> 3) as i16;
     }
-    // 第二趟：4 列 × 8 行（步长 8），落在像素上
+    // 第二趟：4 列 × 8 行（步长 8），先攒成行主序再按行写回像素。
+    let mut out = [[0i32; 4]; 8];
     for i in 0..4usize {
         let s = |k: usize| i32::from(block[k * 8 + i]);
         let (t1, t2, t3, t4) = (
@@ -196,15 +204,21 @@ pub fn inv_trans_4x8(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
             9 * s(1) - 16 * s(3) + 4 * s(5) + 15 * s(7),
             4 * s(1) - 9 * s(3) + 15 * s(5) - 16 * s(7),
         );
-        let base = y * stride + x + i;
-        dst[base] = add_clip(dst[base], (t5 + u1) >> 7);
-        dst[base + stride] = add_clip(dst[base + stride], (t6 + u2) >> 7);
-        dst[base + 2 * stride] = add_clip(dst[base + 2 * stride], (t7 + u3) >> 7);
-        dst[base + 3 * stride] = add_clip(dst[base + 3 * stride], (t8 + u4) >> 7);
-        dst[base + 4 * stride] = add_clip(dst[base + 4 * stride], (t8 - u4 + 1) >> 7);
-        dst[base + 5 * stride] = add_clip(dst[base + 5 * stride], (t7 - u3 + 1) >> 7);
-        dst[base + 6 * stride] = add_clip(dst[base + 6 * stride], (t6 - u2 + 1) >> 7);
-        dst[base + 7 * stride] = add_clip(dst[base + 7 * stride], (t5 - u1 + 1) >> 7);
+        out[0][i] = (t5 + u1) >> 7;
+        out[1][i] = (t6 + u2) >> 7;
+        out[2][i] = (t7 + u3) >> 7;
+        out[3][i] = (t8 + u4) >> 7;
+        out[4][i] = (t8 - u4 + 1) >> 7;
+        out[5][i] = (t7 - u3 + 1) >> 7;
+        out[6][i] = (t6 - u2 + 1) >> 7;
+        out[7][i] = (t5 - u1 + 1) >> 7;
+    }
+    for r in 0..8usize {
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 4];
+        for (d, &v) in row.iter_mut().zip(out[r].iter()) {
+            *d = add_clip(*d, v);
+        }
     }
 }
 
@@ -234,16 +248,23 @@ pub fn inv_trans_4x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
         block[d(2)] = ((t2 + t4) >> 3) as i16;
         block[d(3)] = ((t1 - t3) >> 3) as i16;
     }
-    // 第二趟：4 列 × 4 行（步长 8），落在像素上
+    // 第二趟：4 列 × 4 行（步长 8），先攒成行主序再按行写回像素。
+    let mut out = [[0i32; 4]; 4];
     for i in 0..4usize {
         let s = |k: usize| i32::from(block[k * 8 + i]);
         let (t1, t2) = (17 * (s(0) + s(2)) + 64, 17 * (s(0) - s(2)) + 64);
         let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
-        let base = y * stride + x + i;
-        dst[base] = add_clip(dst[base], (t1 + t3) >> 7);
-        dst[base + stride] = add_clip(dst[base + stride], (t2 - t4) >> 7);
-        dst[base + 2 * stride] = add_clip(dst[base + 2 * stride], (t2 + t4) >> 7);
-        dst[base + 3 * stride] = add_clip(dst[base + 3 * stride], (t1 - t3) >> 7);
+        out[0][i] = (t1 + t3) >> 7;
+        out[1][i] = (t2 - t4) >> 7;
+        out[2][i] = (t2 + t4) >> 7;
+        out[3][i] = (t1 - t3) >> 7;
+    }
+    for r in 0..4usize {
+        let off = (y + r) * stride + x;
+        let row = &mut dst[off..off + 4];
+        for (d, &v) in row.iter_mut().zip(out[r].iter()) {
+            *d = add_clip(*d, v);
+        }
     }
 }
 
