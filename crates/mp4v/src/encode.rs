@@ -808,8 +808,10 @@ struct IntraPlan {
     /// 量化后的系数（**预测前**）—— 重建要用它，解码端加完预测还原的就是它。
     blocks: [[i32; 64]; 6],
     dc_diff: [i32; 6],
-    /// **预测后**的系数。只在 `ac_pred` 为真时有效；否则写位流用 `blocks`。
-    work: [[i32; 64]; 6],
+    /// AC 预测选中时要减掉的邻居边与方向 —— 写位流时按它现算「预测后」的系数，
+    /// 不再存一份 6×256B 的 `work`。
+    nb: [AcVal; 6],
+    dirs: [u8; 6],
     scan: [&'static [u8; 64]; 6],
     /// 该扫描序下由最后一个非零系数决定的 cbp。
     cbp: usize,
@@ -823,7 +825,8 @@ impl IntraPlan {
         Self {
             blocks: [[0; 64]; 6],
             dc_diff: [0; 6],
-            work: [[0; 64]; 6],
+            nb: [[0; 16]; 6],
+            dirs: [0; 6],
             scan: [&ZIGZAG; 6],
             cbp: 0,
             bits: 0,
@@ -895,11 +898,22 @@ fn plan_intra(
         write_dc(&mut plain, plan.dc_diff[n], n < 4)?;
         nz_plain[n] = write_ac(&mut plain, rl_intra, &plan.blocks[n], &ZIGZAG, true)?;
         if use_ac_pred {
-            plan.work[n] = plan.blocks[n];
-            apply_ac_pred(&mut plan.work[n], &nb, d);
+            // 预测后只差首行/首列 14 个值：就地改、数完再加回来，省掉每块 256B 拷贝。
+            apply_ac_pred(&mut plan.blocks[n], &nb, d);
             let scan = if d == 0 { &tables::V_SCAN } else { &tables::H_SCAN };
             write_dc(&mut with_pred, plan.dc_diff[n], n < 4)?;
-            nz_pred[n] = write_ac(&mut with_pred, rl_intra, &plan.work[n], scan, true)?;
+            nz_pred[n] = write_ac(&mut with_pred, rl_intra, &plan.blocks[n], scan, true)?;
+            if d == 0 {
+                for i in 1..8 {
+                    plan.blocks[n][i * 8] += i32::from(nb[i]);
+                }
+            } else {
+                for i in 1..8 {
+                    plan.blocks[n][i] += i32::from(nb[8 + i]);
+                }
+            }
+            plan.nb[n] = nb;
+            plan.dirs[n] = d as u8;
         }
 
         // ---- 5. 早退：两条变体都已经数到 `limit` ----
@@ -960,11 +974,15 @@ fn write_intra_plan<S: Sink>(
     rl_intra: &EncodeRl,
 ) -> Result<()> {
     write_mb_header(w, flavour, plan.cbp, plan.ac_pred)?;
-    // 没开 AC 预测时 `work` 里是空的 —— 系数就是 `blocks`。
-    let coefs = if plan.ac_pred { &plan.work } else { &plan.blocks };
     for n in 0..6 {
         write_dc(w, plan.dc_diff[n], n < 4)?;
-        write_ac(w, rl_intra, &coefs[n], plan.scan[n], true)?;
+        if plan.ac_pred {
+            let mut b = plan.blocks[n];
+            apply_ac_pred(&mut b, &plan.nb[n], usize::from(plan.dirs[n]));
+            write_ac(w, rl_intra, &b, plan.scan[n], true)?;
+        } else {
+            write_ac(w, rl_intra, &plan.blocks[n], plan.scan[n], true)?;
+        }
     }
     Ok(())
 }
