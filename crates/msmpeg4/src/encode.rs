@@ -1210,7 +1210,42 @@ fn write_dc(w: &mut BitWriter, dc_vlc: &[[u32; 2]], level: i32) {
 /// 一个块的 AC 部分：三种 escape 按语法逐位写。
 fn write_ac(w: &mut BitWriter, rl: &RlTable, block: &[i32; 64], intra: bool, run_diff: i32) {
     let start = if intra { 1 } else { 0 };
-    let last_index = match (start..64).rev().find(|&i| block[ZIGZAG[i] as usize] != 0) {
+    // 反向找最后一个非零：4 个扫描位一组先看按位或，尾部大段零时分支数降到 1/4。
+    let mut i = 64usize;
+    let mut last_index = None;
+    while i >= start + 4 {
+        let i0 = i - 1;
+        let i1 = i - 2;
+        let i2 = i - 3;
+        let i3 = i - 4;
+        let any = block[(ZIGZAG[i0] & 63) as usize]
+            | block[(ZIGZAG[i1] & 63) as usize]
+            | block[(ZIGZAG[i2] & 63) as usize]
+            | block[(ZIGZAG[i3] & 63) as usize];
+        if any != 0 {
+            last_index = Some(if block[(ZIGZAG[i0] & 63) as usize] != 0 {
+                i0
+            } else if block[(ZIGZAG[i1] & 63) as usize] != 0 {
+                i1
+            } else if block[(ZIGZAG[i2] & 63) as usize] != 0 {
+                i2
+            } else {
+                i3
+            });
+            break;
+        }
+        i -= 4;
+    }
+    if last_index.is_none() {
+        while i > start {
+            i -= 1;
+            if block[(ZIGZAG[i] & 63) as usize] != 0 {
+                last_index = Some(i);
+                break;
+            }
+        }
+    }
+    let last_index = match last_index {
         Some(i) => i,
         None => return,
     };
