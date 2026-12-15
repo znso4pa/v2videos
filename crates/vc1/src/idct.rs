@@ -176,21 +176,22 @@ pub fn inv_trans_8x4_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
 
 /// 4×8 逆变换（用 8 行 × 前 4 列，**直接写像素**）。
 pub fn inv_trans_4x8(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize, y: usize) {
-    // 第一趟：8 行 × 4 列，就地（步长 8）
-    for i in 0..8usize {
-        let s = |k: usize| i32::from(block[i * 8 + k]);
+    // 第一趟：8 行 × 4 列，落到局部 i16 缓冲（不再回写 block）。
+    let mut tmp = [[0i16; 4]; 8];
+    for r in 0..8usize {
+        let b = &block[r * 8..r * 8 + 4];
+        let s = |k: usize| i32::from(b[k]);
         let (t1, t2) = (17 * (s(0) + s(2)) + 4, 17 * (s(0) - s(2)) + 4);
         let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
-        let d = |k: usize| i * 8 + k;
-        block[d(0)] = ((t1 + t3) >> 3) as i16;
-        block[d(1)] = ((t2 - t4) >> 3) as i16;
-        block[d(2)] = ((t2 + t4) >> 3) as i16;
-        block[d(3)] = ((t1 - t3) >> 3) as i16;
+        tmp[r][0] = ((t1 + t3) >> 3) as i16;
+        tmp[r][1] = ((t2 - t4) >> 3) as i16;
+        tmp[r][2] = ((t2 + t4) >> 3) as i16;
+        tmp[r][3] = ((t1 - t3) >> 3) as i16;
     }
-    // 第二趟：4 列 × 8 行（步长 8），先攒成行主序再按行写回像素。
+    // 第二趟：4 列 × 8 行，先攒成行主序再按行写回像素。
     let mut out = [[0i32; 4]; 8];
     for i in 0..4usize {
-        let s = |k: usize| i32::from(block[k * 8 + i]);
+        let s = |k: usize| i32::from(tmp[k][i]);
         let (t1, t2, t3, t4) = (
             12 * (s(0) + s(4)) + 64,
             12 * (s(0) - s(4)) + 64,
