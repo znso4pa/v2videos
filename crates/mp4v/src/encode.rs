@@ -1405,7 +1405,7 @@ impl PState<'_> {
         // （`fdct_i` 是不透明调用，LLVM 证不出它写满了 64 个 i32）。
         let mut cbp_i = 0usize;
         for (n, slot) in self.qb.iter_mut().enumerate() {
-            let mut nonzero = false;
+            let mut nonzero;
             let mut any = 0i32;
             // ⚠️ **按行取切片再逐元素读**，不要写成 `plane[(oy+r)*pw + ox + c]`。
             // 后者每读一个像素一次边界检查（一块 128 次、一个宏块 768 次），
@@ -1455,19 +1455,11 @@ impl PState<'_> {
             //
             // 「这一块有没有系数」顺手在这个循环里记下 —— 它就是 `inter_cbp` 的那一位。
             // 单独再扫一遍 384 个系数（`iter().any`）是白跑的：这里每个系数都要过一遍。
-            if self.quant.mpeg {
-                for (k, (v, out)) in coef.iter().zip(slot.iter_mut()).enumerate() {
-                    let level = self.quant.quantize_mpeg::<false>(k, *v);
-                    *out = level;
-                    nonzero |= level != 0;
-                }
+            nonzero = if self.quant.mpeg {
+                quantize_inter_mpeg(coef, &self.quant.inter_inv, slot)
             } else {
-                for (k, (v, out)) in coef.iter().zip(slot.iter_mut()).enumerate() {
-                    let level = self.quant.quantize_h263::<false>(k, *v);
-                    *out = level;
-                    nonzero |= level != 0;
-                }
-            }
+                quantize_inter_h263(coef, &self.quant, slot)
+            };
             if self.trellis {
                 trellis_levels(&self.quant, self.rl_inter, &coef, slot, self.quant.lambda());
                 // trellis 会在基线电平上 ∓1，可能把刚好在边界上的值顶出去 —— 夹回来。
@@ -1956,6 +1948,39 @@ fn reconstruct_inter(
 ///   **两种 `quant_type` 都一样**（MPEG 量化的帧内 DC 也走 `dc_scale`）。
 /// - **AC**：按 `quant` 的规则取 `level`（H.263 平坦步长 / MPEG 逐系数矩阵）。
 ///   两种都不必管 escape 上限：MPEG-4 的 ESC3 是 12 位。
+/// 帧间 MPEG 量化的一整块（`coef` → `out`）：把 64 次循环写成直通、无分支的
+/// 形态，让 LLVM 能向量化；返回值是「有没有非零电平」。
+#[inline(always)]
+fn quantize_inter_mpeg(coef: &[i32; 64], inv: &[u32; 64], out: &mut [i32; 64]) -> bool {
+    let mut nz = 0i32;
+    for k in 0..64 {
+        let f = coef[k];
+        let num = f.unsigned_abs() * 8;
+        let v = (((num as u64) * u64::from(inv[k])) >> 32) as i32;
+        let v = v.min(2047);
+        let sign = f >> 31;
+        let level = (v ^ sign) - sign;
+        out[k] = level;
+        nz |= level;
+    }
+    nz != 0
+}
+
+#[inline(always)]
+fn quantize_inter_h263(
+    coef: &[i32; 64],
+    quant: &Quant,
+    out: &mut [i32; 64],
+) -> bool {
+    let mut nz = 0i32;
+    for k in 0..64 {
+        let level = quant.quantize_h263::<false>(k, coef[k]);
+        out[k] = level;
+        nz |= level;
+    }
+    nz != 0
+}
+
 fn quantize_block(
     coeff: &mut [i32; 64],
     n: usize,
