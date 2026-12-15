@@ -1630,10 +1630,10 @@ pub(crate) struct Quant {
     /// 逐系数步长 `2q·W[k]`（自然序）。MPEG 时用。
     intra_step: [i32; 64],
     inter_step: [i32; 64],
-    /// MPEG 两条路的倒数：`ceil(2^48 / 除数)` —— 除数逐系数不同（`8·step` / `2·step`），
-    /// 所以是两张 64 项的表，在 `new` 里按帧算一次。
-    intra_inv: [u64; 64],
-    inter_inv: [u64; 64],
+    /// MPEG 两条路的倒数：`ceil(2^32 / 除数)` —— 公式约掉公因子后
+    /// 除数就是 `step`（帧内）与 `step/2`（帧间），逐系数不同，在 `new` 里按帧算一次。
+    intra_inv: [u32; 64],
+    inter_inv: [u32; 64],
 }
 
 /// 帧内量化偏置，单位是 1/8 个量化步长。
@@ -1671,14 +1671,14 @@ impl Quant {
         let q = i32::from(qscale);
         let mut intra_step = [0i32; 64];
         let mut inter_step = [0i32; 64];
-        let mut intra_inv = [0u64; 64];
-        let mut inter_inv = [0u64; 64];
+        let mut intra_inv = [0u32; 64];
+        let mut inter_inv = [0u32; 64];
         for k in 0..64 {
             intra_step[k] = 2 * q * i32::from(tables::DEFAULT_INTRA_MATRIX[k]);
             inter_step[k] = 2 * q * i32::from(tables::DEFAULT_INTER_MATRIX[k]);
-            // 除数与 `quantize` 里用的一模一样：帧内 `8·step`、帧间 `2·step`。
-            intra_inv[k] = recip48((8 * intra_step[k]) as u64);
-            inter_inv[k] = recip48((2 * inter_step[k]) as u64);
+            // 约掉公因子后的除数：帧内 `step`、帧间 `step/2`。
+            intra_inv[k] = recip(intra_step[k] as u32);
+            inter_inv[k] = recip((inter_step[k] / 2) as u32);
         }
         let qmul = q << 1;
         Self {
@@ -1778,22 +1778,16 @@ impl Quant {
     #[inline(always)]
     fn quantize_mpeg<const INTRA: bool>(&self, k: usize, f: i32) -> i32 {
         let v = if INTRA {
-            // 帧内：重建电平在 `step/16` 的整数倍上。偏置 = `INTRA_BIAS_EIGHTHS`/8 个步长
-            // （`4` 就是四舍五入；写成 8 倍只是为了让更小的偏置也能取整数）。
-            let step = self.intra_step[k];
-            let n = (f.unsigned_abs() as u64) * 128 + (INTRA_BIAS_EIGHTHS * step) as u64;
-            ((n * self.intra_inv[k]) >> 48) as i32
+            // 帧内：`(128|f| + INTRA_BIAS·step) / (8·step)`，约掉公因子 8 后是
+            // `(16|f| + INTRA_BIAS·step/4) / step`。`INTRA_BIAS_EIGHTHS = 4` 时
+            // 分子里的 `step/2` 就是半个步长的四舍五入偏置。
+            let n = f.unsigned_abs() * 16
+                + ((INTRA_BIAS_EIGHTHS * self.intra_step[k]) / 8) as u32;
+            (((n as u64) * u64::from(self.intra_inv[k])) >> 32) as i32
         } else {
-            // 帧间：重建电平在 `step/32` 的**奇数**倍上（`(2|level|+1)`），
-            // 所以最近的合法电平是 `round((|f|·32/step − 1)/2)`，
-            // 也就是下面这个整数式（`step` 那一项就是那个 −1）。
-            // `div_round(N, 2·step)` 的 N = `|f|·32 − step`，而它自己还要 `+ b/2 = + step`
-            // —— 两项正好抵消，所以分子就是 `|f|·32`。
-            // 原式那条 `N ≤ 0 ⇒ 结果 ≤ 0 ⇒ .max(0) = 0` 也自动成立（`|f|·32 ≤ step` 时商为 0）。
-            //
-            // 注意这里**不查 `step`** —— 它已经被折进 `inter_inv[k]` 了，白查一次。
-            let num = (f.unsigned_abs() as u64) * 32;
-            ((num * self.inter_inv[k]) >> 48) as i32
+            // 帧间：`|f|·32 / (2·step)` 约掉公因子 4 后是 `|f|·8 / (step/2)`。
+            let num = f.unsigned_abs() * 8;
+            (((num as u64) * u64::from(self.inter_inv[k])) >> 32) as i32
         };
         // ⚠️ **电平必须夹进位流装得下的范围**，而且**重建要用同一个值** ——
         // ESC3 的 level 字段是 12 位有符号（`& 0xfff`），超了会**静默回绕**：
@@ -1942,14 +1936,6 @@ fn div_round(a: i32, b: i32) -> i32 {
 /// `qmul = 2*qscale ≤ 62`，而 `n = |a| + qmul/2`，`|a| ≤ |DCT 系数| + qadd < 2^13`。
 const fn recip(b: u32) -> u32 {
     (((1u64 << 32) + b as u64 - 1) / b as u64) as u32
-}
-
-/// `ceil(2^48 / b)` —— MPEG 那两条路用（除数大得多，2^32 那档的精度余量不够）。
-///
-/// 依据同 `recip`：`(n · ceil(2^S/b)) >> S == n / b` 只要 `n·b < 2^S`。
-/// 实测范围：`n ≤ |f|·128 + 偏置 < 2^19`、`b = 8·step ≤ 2^15` ⇒ `n·b < 2^34 ≪ 2^48`。
-const fn recip48(b: u64) -> u64 {
-    ((1u64 << 48) + b - 1) / b
 }
 
 /// `qmul` 只取偶数 `2*qscale`（`qscale ∈ 1..=31`）—— 表按 `qmul` 直接索引。
