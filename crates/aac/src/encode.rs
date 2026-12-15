@@ -2610,17 +2610,18 @@ fn write_band_powers(
     let size = tables::SPECTRAL_SIZE[cb - 1] as usize;
     let vecs = tables::CODEBOOK_VECTORS[cb - 1];
 
+    let off = if unsigned { 0 } else { maxval };
+    let range = usize::from(CB_RANGE[cb]);
     let mut base = 0usize;
     for chunk in band.chunks(dim) {
-        let mut q = [0i32; 4];
+        let mut curidx = 0usize;
         for (j, &c) in chunk.iter().enumerate() {
             let m = round_quant(powers[base + j], scale).min(maxval);
-            q[j] = if unsigned || c >= 0.0 { m } else { -m };
+            let level = if unsigned || c >= 0.0 { m } else { -m };
+            curidx = curidx * range + (level + off) as usize;
         }
-        let off = if unsigned { 0 } else { maxval };
-        let mut curidx = 0usize;
-        for j in 0..dim {
-            curidx = curidx * usize::from(CB_RANGE[cb]) + (q[j] + off) as usize;
+        for _ in chunk.len()..dim {
+            curidx = curidx * range + off as usize;
         }
         if curidx >= size {
             return Err(Error::Bad("谱系数索引越界（fu 内不该发生）"));
