@@ -207,8 +207,6 @@ pub fn horizontal_pass_rows(
             vdup_n_s16(c3 as i16),
         );
         let r4 = vdupq_n_s32(r2);
-        let zero = vdupq_n_s32(0);
-        let v255 = vdupq_n_s32(255);
         for j in 0..rows {
             let t = t0 + j * tstep;
             let drow = drow0 + j * dstride;
@@ -246,8 +244,8 @@ pub fn horizontal_pass_rows(
                     vget_high_s16(vd),
                     cv.3,
                 );
-                let l = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lo, r4), 7), zero), v255);
-                let h = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(hi, r4), 7), zero), v255);
+                let l = vshrq_n_s32(vaddq_s32(lo, r4), 7);
+                let h = vshrq_n_s32(vaddq_s32(hi, r4), 7);
                 let u = vqmovun_s16(vcombine_s16(vqmovn_s32(l), vqmovn_s32(h)));
                 vst1_u8(dst.as_mut_ptr().add(drow + i), u);
                 i += 8;
