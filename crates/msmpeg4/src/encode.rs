@@ -960,13 +960,13 @@ fn motion_estimate(
     // 只夹 1) 的话，|MV| ≥ 64（32 像素）时编解码就分叉：误差顺着 MV 预测网格**扇开**。
     // 这个坑是加时间预测（能走到远处）才暴露的 —— 实测 720p 那份样本 PSNR 掉 12 dB，
     // 坏宏块聚成一个从 (26,62) 向右下扩散的扇形。交集一定非空（`d = 0` 即 `mv = pred` 总可行）。
+    // 上下界只取决于预测值，提前算好；每候选省一次 max/min。
+    let lo_x = (-63).max(pred.0 - MV_DIFF_MAX);
+    let hi_x = 63.min(pred.0 + MV_DIFF_MAX);
+    let lo_y = (-63).max(pred.1 - MV_DIFF_MAX);
+    let hi_y = 63.min(pred.1 + MV_DIFF_MAX);
     let clamp2 = |mv: (i32, i32)| -> (i32, i32) {
-        let one = |v: i32, p: i32| -> i32 {
-            let lo = (-63).max(p - MV_DIFF_MAX);
-            let hi = 63.min(p + MV_DIFF_MAX);
-            v.clamp(lo, hi)
-        };
-        (one(mv.0, pred.0), one(mv.1, pred.1))
+        (mv.0.clamp(lo_x, hi_x), mv.1.clamp(lo_y, hi_y))
     };
     let mut sad_of = |mv: (i32, i32), cap: u32| -> u32 {
         // 插值与 SAD **融合**（共享内核 `sad_luma16`）：省掉「先 `mc_luma16` 搬进
