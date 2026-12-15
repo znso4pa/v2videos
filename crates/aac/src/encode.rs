@@ -471,9 +471,6 @@ const MS_MARGIN: f64 = 0.98;
 /// 每带保留 256 个候选，挂在声道状态上跨帧复用。
 struct BandCostCache {
     bands: Vec<Vec<CachedBand>>,
-    /// `band_cost` 用的量化 scratch（不封顶的 `q`）—— 挂在这里**零额外分配**：
-    /// 一条带最多 ~80 个系数，容量涨一次就不再动。
-    q_scratch: Vec<i32>,
     /// 各组谱线的 |x|^(3/4)，同一帧内的所有 sf 候选公用。
     powers: Vec<Vec<f64>>,
 }
@@ -493,7 +490,6 @@ impl BandCostCache {
     fn new() -> Self {
         Self {
             bands: Vec::new(),
-            q_scratch: Vec::new(),
             powers: Vec::new(),
         }
     }
@@ -1135,8 +1131,7 @@ impl Encoder {
             let zero_cost = cached.energy;
             let mut best: Option<(f32, u8, u8)> = None; // (代价, sf, cb)
             let mut evaluate = |sf: i32, best: &mut Option<(f32, u8, u8)>| {
-                let (dist, cb, bits) =
-                    cached_band_cost(cached, band, powers, sf as u8, &mut cache.q_scratch);
+                let (dist, cb, bits) = cached_band_cost(cached, band, powers, sf as u8);
                 // 代价 = 失真 + λ·位数，**全零带在同一把尺子上**。
                 //
                 // ⚠️ 「砍不砍这条带」必须在这儿比：`band_cost_rd` 内部那次
@@ -1946,7 +1941,6 @@ fn cached_band_cost(
     band: &[f32],
     powers: &[f64],
     sf: u8,
-    quantized: &mut Vec<i32>,
 ) -> (f32, u8, u32) {
     let sf_index = usize::from(sf);
     let word = sf_index >> 6;
@@ -1965,7 +1959,7 @@ fn cached_band_cost(
                 band.len().div_ceil(dim) as u32 * u32::from(tables::SPECTRAL_BITS[0][zero_index]);
             (cached.energy, 1, bits)
         } else {
-            band_cost_rd(band, powers, sf, cached.energy, quantized)
+            band_cost_rd(band, powers, sf, cached.energy)
         };
         cached.used[word] |= bit;
     }
@@ -2053,28 +2047,31 @@ fn cached_band_cost(
 ///
 /// 一条路径两个出口是有意的：决策口径只有一份，位数的口径也只有一份
 /// （`band_bits`，与 `write_band` 对拍钉住）。
-fn band_cost_rd(
-    band: &[f32],
-    powers: &[f64],
-    sf: u8,
-    zero_cost: f32,
-    qu: &mut Vec<i32>,
-) -> (f32, u8, u32) {
+fn band_cost_rd(band: &[f32], powers: &[f64], sf: u8, zero_cost: f32) -> (f32, u8, u32) {
     let scale = f64::from(q34(sf));
+    let levels = distortion_levels(sf);
+    // AAC 的条带宽度上限：长窗最大 80，短窗是单窗最大 36 × 组内最多 3 个窗 = 108。
+    // 固定 128 长度的栈数组，省掉逐系数 Vec::push 的容量检查与长度写回。
+    const MAX_BAND_COEFS: usize = 128;
+    let mut qu_buf = [0i32; MAX_BAND_COEFS];
     let mut peak = 0;
-    qu.clear();
-    for &power in powers {
+    // 量化与第一档码本（limit=1）的失真相加在同一趟里；`peak <= 1` 时直接收工。
+    let mut d0 = 0f32;
+    for (dst, (&c, &power)) in qu_buf.iter_mut().zip(band.iter().zip(powers)) {
         let q = round_quant(power, scale);
-        qu.push(q);
+        *dst = q;
         peak = peak.max(q);
+        let abs = f64::from(c.abs());
+        let d = abs - levels[q.min(1) as usize];
+        d0 += (d * d) as f32;
     }
+    let qu = &qu_buf[..band.len()];
 
     // 相同封顶的码本共享逐系数的重建值。第一个不截断任何系数的普通码本
     // 之后，所有更大码本（含 escape）都给出同一失真，平手仍选编号较小者。
     //
-    // 各码本的失真在同一次遍历里算完：每个累加器仍按原来的顺序做 f32 加法，
+    // 其余码本的失真也在同一次遍历里算完：每个累加器仍按原来的顺序做 f32 加法，
     // 所以逐位相同，只是把「逐码本重读 band/qu、重复 f64 转换」并成一趟。
-    let levels = distortion_levels(sf);
     macro_rules! dists {
         ($($a:ident = $lim:literal),+) => {{
             $(let mut $a = 0f32;)+
@@ -2089,63 +2086,60 @@ fn band_cost_rd(
             ($($a,)+)
         }};
     }
-    let mut best: Option<(f32, u8)> = match peak {
-        p if p <= 1 => {
-            let (d0,) = dists!(a0 = 1usize);
-            Some((d0, 1))
+    let mut best: Option<(f32, u8)> = Some((d0, 1));
+    if peak > 1 {
+        match peak {
+            p if p <= 2 => {
+                let (d1,) = dists!(a1 = 2usize);
+                if d1 < d0 {
+                    best = Some((d1, 3));
+                }
+            }
+            p if p <= 4 => {
+                let (d1, d2,) = dists!(a1 = 2usize, a2 = 4usize);
+                let mut b = (d0, 1u8);
+                if d1 < b.0 {
+                    b = (d1, 3);
+                }
+                if d2 < b.0 {
+                    b = (d2, 5);
+                }
+                best = Some(b);
+            }
+            p if p <= 7 => {
+                let (d1, d2, d3,) = dists!(a1 = 2usize, a2 = 4usize, a3 = 7usize);
+                let mut b = (d0, 1u8);
+                if d1 < b.0 {
+                    b = (d1, 3);
+                }
+                if d2 < b.0 {
+                    b = (d2, 5);
+                }
+                if d3 < b.0 {
+                    b = (d3, 7);
+                }
+                best = Some(b);
+            }
+            _ => {
+                let (d1, d2, d3, d4,) =
+                    dists!(a1 = 2usize, a2 = 4usize, a3 = 7usize, a4 = 12usize);
+                let mut b = (d0, 1u8);
+                if d1 < b.0 {
+                    b = (d1, 3);
+                }
+                if d2 < b.0 {
+                    b = (d2, 5);
+                }
+                if d3 < b.0 {
+                    b = (d3, 7);
+                }
+                if d4 < b.0 {
+                    b = (d4, 9);
+                }
+                best = Some(b);
+            }
         }
-        p if p <= 2 => {
-            let (d0, d1,) = dists!(a0 = 1usize, a1 = 2usize);
-            let mut best = (d0, 1u8);
-            if d1 < best.0 {
-                best = (d1, 3);
-            }
-            Some(best)
-        }
-        p if p <= 4 => {
-            let (d0, d1, d2,) = dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize);
-            let mut best = (d0, 1u8);
-            if d1 < best.0 {
-                best = (d1, 3);
-            }
-            if d2 < best.0 {
-                best = (d2, 5);
-            }
-            Some(best)
-        }
-        p if p <= 7 => {
-            let (d0, d1, d2, d3,) = dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize, a3 = 7usize);
-            let mut best = (d0, 1u8);
-            if d1 < best.0 {
-                best = (d1, 3);
-            }
-            if d2 < best.0 {
-                best = (d2, 5);
-            }
-            if d3 < best.0 {
-                best = (d3, 7);
-            }
-            Some(best)
-        }
-        _ => {
-            let (d0, d1, d2, d3, d4,) =
-                dists!(a0 = 1usize, a1 = 2usize, a2 = 4usize, a3 = 7usize, a4 = 12usize);
-            let mut best = (d0, 1u8);
-            if d1 < best.0 {
-                best = (d1, 3);
-            }
-            if d2 < best.0 {
-                best = (d2, 5);
-            }
-            if d3 < best.0 {
-                best = (d3, 7);
-            }
-            if d4 < best.0 {
-                best = (d4, 9);
-            }
-            Some(best)
-        }
-    };
+    }
     if peak > i32::from(CB_MAXVAL[9]) {
         let dist = escape_dist(band, qu, levels, sf);
         if best.is_none_or(|(cost, _)| dist < cost) {
@@ -3156,7 +3150,6 @@ mod tests {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             state
         };
-        let mut scratch: Vec<i32> = Vec::new();
         for case in 0..64usize {
             // 长度取 4 的倍数 —— AAC 的 swb 频带宽度都是 4 的倍数（`band_code` 的前提）。
             let len = 4 * (1 + case % 10);
@@ -3181,13 +3174,12 @@ mod tests {
             let mut cache = BandCostCache::new();
             cache.reset(&[(&band, &[0, len as u16], 1)]);
             for sf in 0..=u8::MAX {
-                let fast = band_cost_rd(&band, &powers, sf, band_energy(&band), &mut scratch);
+                let fast = band_cost_rd(&band, &powers, sf, band_energy(&band));
                 let cached = cached_band_cost(
                     &mut cache.bands[0][0],
                     &band,
                     &cache.powers[0],
                     sf,
-                    &mut cache.q_scratch,
                 );
                 assert_eq!(
                     (cached.0.to_bits(), cached.1, cached.2),
