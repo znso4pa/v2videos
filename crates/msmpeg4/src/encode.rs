@@ -580,9 +580,11 @@ impl Encoder {
                 let inter_len = wtr.bit_pos() - inter_base;
 
                 // ---- 帧内路径：原始像素（不是残差）→ fdct → 量化 ----
-                let mut use_intra = false;
-                let mut qb_intra = [[0i32; 64]; 6];
+                //
+                // 只有真的去试帧内时才建 `qb_intra`（绝大多数宏块不试，省每宏块
+                // 1.5KB 的清零）；试赢了就地重建并 `continue`，不走帧间路径。
                 if inter_len > intra_floor {
+                    let mut qb_intra = [[0i32; 64]; 6];
                     let mut cbp_intra = 0u32;
                     for n in 0..6usize {
                         let luma = n < 4;
@@ -644,50 +646,42 @@ impl Encoder {
                         y_dc_scale,
                         c_dc_scale,
                     )?;
-                    use_intra = w_i.bit_pos() < inter_len;
-                    if !use_intra {
-                        snap.restore(
-                            &mut self.dc_luma,
-                            &mut self.dc_cb,
-                            &mut self.dc_cr,
-                        );
+                    if w_i.bit_pos() < inter_len {
+                        // DC 网格的更新在 scratch 里已经发生 —— 帧内赢了，保留它。
+                        intra_count += 1;
+                        wtr.rewind(mark);
+                        wtr.append(&w_i);
+                        // 重建：帧内 = 反量化后 idct_put **覆盖**
+                        for n in 0..6usize {
+                            let (plane, stride, _px, _py) = recon_at(&mut cur, n, mbx, mby);
+                            let mut rb = [0i16; 64];
+                            let scale = if n < 4 { y_dc_scale } else { c_dc_scale };
+                            rb[0] = (qb_intra[n][0] * scale) as i16;
+                            for k in 1..64usize {
+                                rb[k] = dequant(qb_intra[n][k], qmul, qadd);
+                            }
+                            idct_put(&mut rb, plane, stride);
+                        }
+                        continue;
                     }
+                    snap.restore(&mut self.dc_luma, &mut self.dc_cb, &mut self.dc_cr);
                 }
 
-                // ---- 位流：帧间已经在里面；帧内赢了才回退并接上试编的结果 ----
-                if use_intra {
-                    // DC 网格的更新在 scratch 里已经发生 —— 帧内赢了，保留它。
-                    intra_count += 1;
-                    wtr.rewind(mark);
-                    wtr.append(&w_i);
-                    // 重建：帧内 = 反量化后 idct_put **覆盖**
-                    for n in 0..6usize {
-                        let (plane, stride, _px, _py) = recon_at(&mut cur, n, mbx, mby);
-                        let mut rb = [0i16; 64];
-                        let scale = if n < 4 { y_dc_scale } else { c_dc_scale };
-                        rb[0] = (qb_intra[n][0] * scale) as i16;
-                        for k in 1..64usize {
-                            rb[k] = dequant(qb_intra[n][k], qmul, qadd);
-                        }
-                        idct_put(&mut rb, plane, stride);
+                // ---- 帧间：位流已经在 `wtr` 里，不用再搬一遍 ----
+                // 帧间才写 MV 网格；帧内宏块留着 (0,0)（与解码端一致）。
+                let g = self.mv_grid.idx(mbx, mby);
+                self.mv_grid.data[g] = mv;
+                // 只在 CBP 标出的块上叠残差，其余块保留 MC 预测。
+                for (n, block) in qb.iter().enumerate() {
+                    if cbp & (1 << (5 - n)) == 0 {
+                        continue;
                     }
-                } else {
-                    // 帧间位流已经在 `wtr` 里，不用再搬一遍。
-                    // 帧间才写 MV 网格；帧内宏块留着 (0,0)（与解码端一致）。
-                    let g = self.mv_grid.idx(mbx, mby);
-                    self.mv_grid.data[g] = mv;
-                    // 只在 CBP 标出的块上叠残差，其余块保留 MC 预测。
-                    for (n, block) in qb.iter().enumerate() {
-                        if cbp & (1 << (5 - n)) == 0 {
-                            continue;
-                        }
-                        let (plane, stride, _px, _py) = recon_at(&mut cur, n, mbx, mby);
-                        let mut rb = [0i16; 64];
-                        for k in 0..64usize {
-                            rb[k] = dequant(block[k], qmul, qadd);
-                        }
-                        idct_add(&mut rb, plane, stride);
+                    let (plane, stride, _px, _py) = recon_at(&mut cur, n, mbx, mby);
+                    let mut rb = [0i16; 64];
+                    for k in 0..64usize {
+                        rb[k] = dequant(block[k], qmul, qadd);
                     }
+                    idct_add(&mut rb, plane, stride);
                 }
             }
         }
