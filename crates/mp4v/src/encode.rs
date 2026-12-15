@@ -1837,6 +1837,7 @@ impl Quant {
     }
 
     /// 帧间块的失配控制（只有 `quant_type = 1` 做，见结构体文档）。
+    #[cfg(test)]
     fn mismatch_control(&self, rb: &mut [i16; 64]) {
         if !self.mpeg {
             return;
@@ -1865,8 +1866,19 @@ fn reconstruct_intra(
         let scale = if n < 4 { y_dc_scale } else { c_dc_scale };
         let mut rb = [0i16; 64];
         rb[0] = (blocks[n][0] * scale) as i16;
-        for k in 1..64 {
-            rb[k] = quant.dequant(k, blocks[n][k], true) as i16;
+        if quant.mpeg {
+            // 帧内 MPEG 反量化：`(|L|·step) >> 4`，`L=0` 时自然得 0（无分支）。
+            let step = &quant.intra_step;
+            for k in 1..64 {
+                let l = blocks[n][k];
+                let a = (l.unsigned_abs() * (step[k] as u32)) >> 4;
+                let v = if l < 0 { -(a as i32) } else { a as i32 };
+                rb[k] = v as i16;
+            }
+        } else {
+            for k in 1..64 {
+                rb[k] = quant.dequant(k, blocks[n][k], true) as i16;
+            }
         }
         let (plane, stride) = recon_at(cur, n, mbx, mby);
         idct_put(&mut rb, plane, stride);
@@ -1887,10 +1899,32 @@ fn reconstruct_inter(
             continue;
         }
         let mut rb = [0i16; 64];
-        for (k, slot) in rb.iter_mut().enumerate() {
-            *slot = quant.dequant(k, blocks[n][k], false) as i16;
+        if quant.mpeg {
+            // 帧间 MPEG 反量化顺带算失配控制的奇偶和，省掉再走一遍 64 项。
+            let step = &quant.inter_step;
+            let mut sum = -1i32;
+            for (k, slot) in rb.iter_mut().enumerate() {
+                let l = blocks[n][k];
+                let v = if l == 0 {
+                    0
+                } else {
+                    let a = ((2 * l.unsigned_abs() + 1) * (step[k] as u32)) >> 5;
+                    if l < 0 {
+                        -(a as i32)
+                    } else {
+                        a as i32
+                    }
+                };
+                let v = v as i16;
+                *slot = v;
+                sum += i32::from(v);
+            }
+            rb[63] ^= (sum & 1) as i16;
+        } else {
+            for (k, slot) in rb.iter_mut().enumerate() {
+                *slot = quant.dequant(k, blocks[n][k], false) as i16;
+            }
         }
-        quant.mismatch_control(&mut rb);
         let (plane, stride) = recon_at(cur, n, mbx, mby);
         idct_add(&mut rb, plane, stride);
     }
