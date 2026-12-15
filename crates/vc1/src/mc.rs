@@ -557,6 +557,15 @@ impl Ctx<'_, '_> {
         } else {
             (&self.next_planes.y, &mut self.planes.y)
         };
+        #[cfg(target_arch = "aarch64")]
+        {
+            if avg {
+                crate::neon::avg_block_rows(dst, stride, dx, dy, src, stride, sx, sy, 16, 16);
+            } else {
+                crate::neon::copy_block_rows(dst, stride, dx, dy, src, stride, sx, sy, 16, 16);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for j in 0..16 {
             let d = (dy + j) * stride + dx;
             let s = (sy + j) * stride + sx;
@@ -627,6 +636,15 @@ impl Ctx<'_, '_> {
                 } else {
                     (&self.next_planes.y, &mut self.planes.y)
                 };
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if avg {
+                        crate::neon::avg_block_rows(dst, stride, dx, dy, src, stride, dx, dy, 16, 16);
+                    } else {
+                        crate::neon::copy_block_rows(dst, stride, dx, dy, src, stride, dx, dy, 16, 16);
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for j in 0..16 {
                     let o = (dy + j) * stride + dx;
                     if avg {
@@ -645,6 +663,15 @@ impl Ctx<'_, '_> {
                     (_, 1) => (&self.next_planes.u, &mut self.planes.u),
                     (_, _) => (&self.next_planes.v, &mut self.planes.v),
                 };
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if avg {
+                        crate::neon::avg_block_rows(dst, cstride, cdx, cdy, src, cstride, cdx, cdy, 8, 8);
+                    } else {
+                        crate::neon::copy_block_rows(dst, cstride, cdx, cdy, src, cstride, cdx, cdy, 8, 8);
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for j in 0..8 {
                     let o = (cdy + j) * cstride + cdx;
                     if avg {
@@ -734,6 +761,9 @@ impl Ctx<'_, '_> {
                     );
                 }
                 let dst = self.plane_mut(0);
+                #[cfg(target_arch = "aarch64")]
+                crate::neon::avg_block_rows(dst, stride, dx, dy, &tmp, 16, 0, 0, 16, 16);
+                #[cfg(not(target_arch = "aarch64"))]
                 for j in 0..16 {
                     for i in 0..16 {
                         let o = (dy + j) * stride + dx + i;
@@ -791,6 +821,15 @@ impl Ctx<'_, '_> {
                         (_, 1) => (&self.next_planes.u, &mut self.planes.u),
                         (_, _) => (&self.next_planes.v, &mut self.planes.v),
                     };
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if avg {
+                            crate::neon::avg_block_rows(dst, cstride, cdx, cdy, src, cstride, ux, uy, 8, 8);
+                        } else {
+                            crate::neon::copy_block_rows(dst, cstride, cdx, cdy, src, cstride, ux, uy, 8, 8);
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
                     for j in 0..8 {
                         let d = (cdy + j) * cstride + cdx;
                         let s = (uy + j) * cstride + ux;
@@ -836,6 +875,9 @@ impl Ctx<'_, '_> {
                             );
                         }
                         let dst = self.plane_mut(plane);
+                        #[cfg(target_arch = "aarch64")]
+                        crate::neon::avg_block_rows(dst, cstride, cdx, cdy, &tmp, 8, 0, 0, 8, 8);
+                        #[cfg(not(target_arch = "aarch64"))]
                         for j in 0..8 {
                             for i in 0..8 {
                                 let o = (cdy + j) * cstride + cdx + i;
@@ -880,6 +922,9 @@ impl Ctx<'_, '_> {
                 let mut tmp = [0u8; 8 * 8];
                 chroma_mc(&mut tmp, 8, 0, 0, b, 0, CHROMA_BUF_STRIDE, cdx_q << 1, cdy_q << 1, rnd_bit);
                 let dst = self.plane_mut(plane);
+                #[cfg(target_arch = "aarch64")]
+                crate::neon::avg_block_rows(dst, cstride, cdx, cdy, &tmp, 8, 0, 0, 8, 8);
+                #[cfg(not(target_arch = "aarch64"))]
                 for j in 0..8 {
                     for i in 0..8 {
                         let o = (cdy + j) * cstride + cdx + i;
@@ -916,6 +961,9 @@ impl Ctx<'_, '_> {
                 let (sx, sy) = (sx as usize, sy as usize);
                 let ys = self.plane_stride(0);
                 let (src, dst) = (&self.ref_planes.y, &mut self.planes.y);
+                #[cfg(target_arch = "aarch64")]
+                crate::neon::copy_block_rows(dst, ys, bx, by, src, ys, sx, sy, 8, 8);
+                #[cfg(not(target_arch = "aarch64"))]
                 for j in 0..8 {
                     let d = (by + j) * ys + bx;
                     let s = (sy + j) * ys + sx;
@@ -1065,12 +1113,18 @@ impl Ctx<'_, '_> {
             if ux + 8 <= cw && uy + 8 <= ch {
                 {
                     let (src, dst) = (&self.ref_planes.u, &mut self.planes.u);
+                    #[cfg(target_arch = "aarch64")]
+                    crate::neon::copy_block_rows(dst, cstride, dx, dy, src, cstride, ux, uy, 8, 8);
+                    #[cfg(not(target_arch = "aarch64"))]
                     for j in 0..8 {
                         copy_row_k::<8>(dst, (dy + j) * cstride + dx, src, (uy + j) * cstride + ux);
                     }
                 }
                 {
                     let (src, dst) = (&self.ref_planes.v, &mut self.planes.v);
+                    #[cfg(target_arch = "aarch64")]
+                    crate::neon::copy_block_rows(dst, cstride, dx, dy, src, cstride, ux, uy, 8, 8);
+                    #[cfg(not(target_arch = "aarch64"))]
                     for j in 0..8 {
                         copy_row_k::<8>(dst, (dy + j) * cstride + dx, src, (uy + j) * cstride + ux);
                     }

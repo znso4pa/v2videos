@@ -573,3 +573,90 @@ pub fn hpel_avg4_row_stride(
         }
     }
 }
+
+/// 整像素参考块拷贝：`w` ∈ {8, 16} 时每行一次向量载入/存储。
+/// 调用方保证源、目的块都在各自平面内（`mc.rs` 的整像素快路已经判过）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn copy_block_rows(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    sstride: usize,
+    sx: usize,
+    sy: usize,
+    w: usize,
+    h: usize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        if w == 16 {
+            for j in 0..h {
+                let sp = src.as_ptr().add((sy + j) * sstride + sx);
+                let dp = dst.as_mut_ptr().add((dy + j) * dstride + dx);
+                vst1q_u8(dp, vld1q_u8(sp));
+            }
+        } else if w == 8 {
+            for j in 0..h {
+                let sp = src.as_ptr().add((sy + j) * sstride + sx);
+                let dp = dst.as_mut_ptr().add((dy + j) * dstride + dx);
+                vst1_u8(dp, vld1_u8(sp));
+            }
+        } else {
+            for j in 0..h {
+                let sp = (sy + j) * sstride + sx;
+                let dp = (dy + j) * dstride + dx;
+                for i in 0..w {
+                    dst[dp + i] = src[sp + i];
+                }
+            }
+        }
+    }
+}
+
+/// 整像素块平均：`dst = (dst + src + 1) >> 1`（`vrhadd` 与标量逐位一致）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn avg_block_rows(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    sstride: usize,
+    sx: usize,
+    sy: usize,
+    w: usize,
+    h: usize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        if w == 16 {
+            for j in 0..h {
+                let sp = src.as_ptr().add((sy + j) * sstride + sx);
+                let dp = dst.as_mut_ptr().add((dy + j) * dstride + dx);
+                let a = vld1q_u8(dp);
+                let b = vld1q_u8(sp);
+                vst1q_u8(dp, vrhaddq_u8(a, b));
+            }
+        } else if w == 8 {
+            for j in 0..h {
+                let sp = src.as_ptr().add((sy + j) * sstride + sx);
+                let dp = dst.as_mut_ptr().add((dy + j) * dstride + dx);
+                let a = vld1_u8(dp);
+                let b = vld1_u8(sp);
+                vst1_u8(dp, vrhadd_u8(a, b));
+            }
+        } else {
+            for j in 0..h {
+                let sp = (sy + j) * sstride + sx;
+                let dp = (dy + j) * dstride + dx;
+                for i in 0..w {
+                    dst[dp + i] = ((u32::from(dst[dp + i]) + u32::from(src[sp + i]) + 1) >> 1) as u8;
+                }
+            }
+        }
+    }
+}
