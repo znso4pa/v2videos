@@ -1888,9 +1888,9 @@ fn reconstruct_intra(
             let step = &quant.intra_step;
             for k in 1..64 {
                 let l = blocks[n][k];
-                let a = (l.unsigned_abs() * (step[k] as u32)) >> 4;
-                let v = if l < 0 { -(a as i32) } else { a as i32 };
-                rb[k] = v as i16;
+                let a = ((l.unsigned_abs() * (step[k] as u32)) >> 4) as i32;
+                let s = l >> 31;
+                rb[k] = ((a ^ s) - s) as i16;
             }
         } else {
             for k in 1..64 {
@@ -1922,17 +1922,10 @@ fn reconstruct_inter(
             let mut sum = -1i32;
             for (k, slot) in rb.iter_mut().enumerate() {
                 let l = blocks[n][k];
-                let v = if l == 0 {
-                    0
-                } else {
-                    let a = ((2 * l.unsigned_abs() + 1) * (step[k] as u32)) >> 5;
-                    if l < 0 {
-                        -(a as i32)
-                    } else {
-                        a as i32
-                    }
-                };
-                let v = v as i16;
+                let a = ((2 * l.unsigned_abs() + 1) * (step[k] as u32)) >> 5;
+                let a = a & 0u32.wrapping_sub(u32::from(l != 0));
+                let s = l >> 31;
+                let v = ((a as i32 ^ s) - s) as i16;
                 *slot = v;
                 sum += i32::from(v);
             }
