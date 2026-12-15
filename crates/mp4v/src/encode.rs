@@ -1419,7 +1419,6 @@ impl PState<'_> {
         //
         // 帧内这一趟**只数位数不写位流**（`plan_intra`），而且数到 `inter_bits`
         // 就早退 —— 赢不了就没有必要把 6 个块全算完。
-        let mut snaps = ([0i32; 6], [[0i16; 16]; 6]);
         let mut tried = false;
         // 帧内候选的闸门：`inter_sad` 相对「这块的帧内复杂度」大到一定程度才试。
         // `speed` 越大越少试（少掉的那部分 PSNR 换速度，见 `EncoderConfig::speed`）。
@@ -1436,8 +1435,6 @@ impl PState<'_> {
             }
         };
         if try_intra {
-            let dc_snap = self.dc.snap(mbx, mby);
-            let ac_snap = self.ac.snap(mbx, mby);
             let ok = plan_intra(
                 self.sy,
                 self.su,
@@ -1457,12 +1454,11 @@ impl PState<'_> {
                 inter_bits,
             )?;
             if !ok {
-                // 早退：DC / AC 网格可能只改了一半，还原。
-                self.dc.restore(mbx, mby, &dc_snap);
-                self.ac.restore(mbx, mby, &ac_snap);
+                // 早退：DC / AC 网格可能只改了一半，清回帧间宏块的初始值。
+                self.dc.restore(mbx, mby);
+                self.ac.restore(mbx, mby);
             }
             tried = ok;
-            snaps = (dc_snap, ac_snap);
         } else if !skip {
             // 帧间明显更好 —— 省掉帧内那一趟试编（网格也不用动，与 `skip` 那条同形）。
             self.intra_skips += 1;
@@ -1491,8 +1487,8 @@ impl PState<'_> {
             // 等价于解码端的 `ff_clean_intra_table_entries`）。
             // `skip` 时网格根本没被动过，不用还原。
             if tried {
-                self.dc.restore(mbx, mby, &snaps.0);
-                self.ac.restore(mbx, mby, &snaps.1);
+                self.dc.restore(mbx, mby);
+                self.ac.restore(mbx, mby);
             }
             // 两条分支都不再「贴预测」：`mb` 开头就把 MC 结果写进 `cur` 了，
             // 而这一段（ME 之后到定胜负）没有任何东西动过 `cur` 的像素
@@ -1995,23 +1991,13 @@ impl DcGrid {
         }
     }
 
-    /// 读本宏块自己的 6 个格子（亮度 4 + 色度 2）。
-    fn snap(&self, mbx: usize, mby: usize) -> [i32; 6] {
-        let mut out = [DC_NONE; 6];
-        for (n, slot) in out.iter_mut().enumerate() {
-            let (col, row) = cell_of(n, mbx, mby);
-            *slot = self.at(n, col, row);
-        }
-        out
-    }
-
-    /// 还原 `snap` 拍下的 6 个格子。
+    /// 把本宏块自己的 6 个格子清回初始值（`DC_NONE`）。
     ///
-    /// 因为每个格子一帧里只被写一次，快照的值必然是初值 —— 也就是说「还原」等价于
+    /// 因为每个格子一帧里只被写一次，快照的值必然是初值 ——「还原」等价于
     /// 「清成 1024」，正是解码端 `ff_clean_intra_table_entries` 对**帧间宏块**做的事。
-    fn restore(&mut self, mbx: usize, mby: usize, snap: &[i32; 6]) {
-        for (n, &v) in snap.iter().enumerate() {
-            self.set(n, mbx, mby, v);
+    fn restore(&mut self, mbx: usize, mby: usize) {
+        for n in 0..6 {
+            self.set(n, mbx, mby, DC_NONE);
         }
     }
 }
@@ -2081,21 +2067,11 @@ impl AcGrid {
         }
     }
 
-    /// 读本宏块自己的 6 个格子（亮度 4 + 色度 2）。
-    fn snap(&self, mbx: usize, mby: usize) -> [AcVal; 6] {
-        let mut out = [[0i16; 16]; 6];
-        for (n, slot) in out.iter_mut().enumerate() {
+    /// 把本宏块自己的 6 个格子清成全 0（与解码端对帧间宏块做的一致）。
+    fn restore(&mut self, mbx: usize, mby: usize) {
+        for n in 0..6 {
             let (col, row) = cell_of(n, mbx, mby);
-            *slot = self.get(n, col as usize, row as usize);
-        }
-        out
-    }
-
-    /// 还原 `snap` 拍下的 6 个格子（= 清成全 0，与解码端对帧间宏块做的一致）。
-    fn restore(&mut self, mbx: usize, mby: usize, snap: &[AcVal; 6]) {
-        for (n, &v) in snap.iter().enumerate() {
-            let (col, row) = cell_of(n, mbx, mby);
-            self.put(n, col as usize, row as usize, v);
+            self.put(n, col as usize, row as usize, [0i16; 16]);
         }
     }
 }
