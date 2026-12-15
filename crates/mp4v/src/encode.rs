@@ -1410,19 +1410,18 @@ impl PState<'_> {
             // 后者每读一个像素一次边界检查（一块 128 次、一个宏块 768 次），
             // 而且 `pw` 是运行期值，LLVM 证不出「8 个下标都安全」。
             // 取一次 `&plane[at..at+8]` 只剩每行一次检查。
-            let mut differ = 0u8;
+            let mut differ = false;
             if n < 4 {
                 let ox = mbx * 16 + (n & 1) * 8;
                 let oy = mby * 16 + (n >> 1) * 8;
                 for r in 0..8usize {
                     let at = (oy + r) * self.pw + ox;
-                    let s = &self.sy[at..at + 8];
-                    let c = &self.cur.y[at..at + 8];
-                    for (&a, &b) in s.iter().zip(c) {
-                        differ |= a ^ b;
+                    if self.sy[at..at + 8] != self.cur.y[at..at + 8] {
+                        differ = true;
+                        break;
                     }
                 }
-                if differ == 0 {
+                if !differ {
                     continue;
                 }
                 for (r, out) in res.chunks_exact_mut(8).enumerate() {
@@ -1439,13 +1438,12 @@ impl PState<'_> {
                 let cur_plane = if n == 4 { &self.cur.u } else { &self.cur.v };
                 for r in 0..8usize {
                     let at = (mby * 8 + r) * cw + mbx * 8;
-                    let s = &plane[at..at + 8];
-                    let c = &cur_plane[at..at + 8];
-                    for (&a, &b) in s.iter().zip(c) {
-                        differ |= a ^ b;
+                    if plane[at..at + 8] != cur_plane[at..at + 8] {
+                        differ = true;
+                        break;
                     }
                 }
-                if differ == 0 {
+                if !differ {
                     continue;
                 }
                 for (r, out) in res.chunks_exact_mut(8).enumerate() {
