@@ -23,6 +23,15 @@ impl<T: Copy + Default> Grid<T> {
             data: vec![init; (w + 2) * (h + 2)],
         }
     }
+    /// 复用已有缓冲重设尺寸与初值（省每帧一次分配）。
+    pub(crate) fn reset(&mut self, w: usize, h: usize, init: T) {
+        self.w = w + 2;
+        let len = (w + 2) * (h + 2);
+        if self.data.len() != len {
+            self.data.resize(len, init);
+        }
+        self.data.fill(init);
+    }
     pub(crate) fn idx(&self, gx: usize, gy: usize) -> usize {
         (gy + 1) * self.w + (gx + 1)
     }

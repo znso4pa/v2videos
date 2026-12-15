@@ -221,10 +221,10 @@ impl Encoder {
         let dc_vlc_c = &tables::DC[self.cfg.dc_table_index as usize][1];
         let mb_intra_vlc = &tables::MB_INTRA;
 
-        self.dc_luma = Grid::with_init(2 * mb_w, 2 * mb_h, 1024);
-        self.dc_cb = Grid::with_init(mb_w, mb_h, 1024);
-        self.dc_cr = Grid::with_init(mb_w, mb_h, 1024);
-        self.coded = Grid::new(2 * mb_w, 2 * mb_h);
+        self.dc_luma.reset(2 * mb_w, 2 * mb_h, 1024);
+        self.dc_cb.reset(mb_w, mb_h, 1024);
+        self.dc_cr.reset(mb_w, mb_h, 1024);
+        self.coded.reset(2 * mb_w, 2 * mb_h, 0);
 
         // 重建缓冲：P 帧运动补偿参考的是**重建后**的帧，不是原图 ——
         // 有损编码里解码端只能拿到重建值，参考它才不会漂移。
@@ -447,12 +447,12 @@ impl Encoder {
             Some(p) if p.pw == pw && p.ph == ph => p,
             _ => Planes::new(pw, ph),
         };
-        self.mv_grid = Grid::new(mb_w, mb_h);
+        self.mv_grid.reset(mb_w, mb_h, (0, 0));
         // **DC 网格每帧重置 1024**（与解码端同款：P 帧里帧内宏块的 DC 预测
         // 从这张网格读 —— 不重置会把上一帧的 DC 带进来，预测全偏）。
-        self.dc_luma = Grid::with_init(2 * mb_w, 2 * mb_h, 1024);
-        self.dc_cb = Grid::with_init(mb_w, mb_h, 1024);
-        self.dc_cr = Grid::with_init(mb_w, mb_h, 1024);
+        self.dc_luma.reset(2 * mb_w, 2 * mb_h, 1024);
+        self.dc_cb.reset(mb_w, mb_h, 1024);
+        self.dc_cr.reset(mb_w, mb_h, 1024);
 
         // 帧内路径的**位数下限**：MB 类型（cbp=0 的码）+ 1 位 ac_pred + 6 个全 0 的
         // DC 码。帧间路径比这还便宜时，帧内不可能赢，直接跳过评估。
