@@ -2176,27 +2176,95 @@ fn band_bits(band: &[f32], cb: u8, qu: &[i32]) -> u32 {
     let bit_tab = &SPECTRAL_BITS_WITH_SIGN[cb - 1][..usize::from(tables::SPECTRAL_SIZE[cb - 1])];
     let range = usize::from(CB_RANGE[cb]);
     let offset = if unsigned { 0 } else { maxval };
+    let n = band.len();
+    let qu = &qu[..n];
     let mut bits = 0u32;
-    for (chunk, quantized) in band.chunks(dim).zip(qu[..band.len()].chunks(dim)) {
-        let mut index = 0usize;
-        for (&c, &q) in chunk.iter().zip(quantized) {
-            let magnitude = q.min(maxval);
-            let level = if unsigned || c >= 0.0 { magnitude } else { -magnitude };
-            index = index * range + (level + offset) as usize;
-        }
-        for _ in chunk.len()..dim {
-            index = index * range + offset as usize;
-        }
-        let Some(&code_bits) = bit_tab.get(index) else {
-            return u32::MAX / 2;
-        };
-        bits += u32::from(code_bits);
-        if cb == CB_ESC {
-            for &q in quantized {
-                if q >= maxval {
-                    bits += escape_bits(q.min(ESCAPE_COEF_MAX));
+    macro_rules! add_bits {
+        ($index:expr, $quantized:expr) => {{
+            let Some(&code_bits) = bit_tab.get($index) else {
+                return u32::MAX / 2;
+            };
+            bits += u32::from(code_bits);
+            if cb == CB_ESC {
+                for &q in $quantized {
+                    if q >= maxval {
+                        bits += escape_bits(q.min(ESCAPE_COEF_MAX));
+                    }
                 }
             }
+        }};
+    }
+    // 码本只有 dim = 4 与 dim = 2 两种。按维度展开主循环，省掉内层动态循环与
+    // 无符号码本上用不到的 band 读取；索引仍按原来的顺序累乘，结果逐位相同。
+    if dim == 4 {
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let index = if unsigned {
+                let v0 = qu[i].min(maxval) as usize;
+                let v1 = qu[i + 1].min(maxval) as usize;
+                let v2 = qu[i + 2].min(maxval) as usize;
+                let v3 = qu[i + 3].min(maxval) as usize;
+                ((v0 * range + v1) * range + v2) * range + v3
+            } else {
+                let level = |j: usize| {
+                    let m = qu[i + j].min(maxval);
+                    let c = band[i + j];
+                    (if c >= 0.0 { m } else { -m }) + offset
+                };
+                let v0 = level(0) as usize;
+                let v1 = level(1) as usize;
+                let v2 = level(2) as usize;
+                let v3 = level(3) as usize;
+                ((v0 * range + v1) * range + v2) * range + v3
+            };
+            add_bits!(index, &qu[i..i + 4]);
+            i += 4;
+        }
+        if i < n {
+            let mut index = 0usize;
+            for j in i..n {
+                let m = qu[j].min(maxval);
+                let c = band[j];
+                let level = if unsigned || c >= 0.0 { m } else { -m };
+                index = index * range + (level + offset) as usize;
+            }
+            for _ in (n - i)..4 {
+                index = index * range + offset as usize;
+            }
+            add_bits!(index, &qu[i..n]);
+        }
+    } else {
+        let mut i = 0usize;
+        while i + 2 <= n {
+            let index = if unsigned {
+                let v0 = qu[i].min(maxval) as usize;
+                let v1 = qu[i + 1].min(maxval) as usize;
+                v0 * range + v1
+            } else {
+                let level = |j: usize| {
+                    let m = qu[i + j].min(maxval);
+                    let c = band[i + j];
+                    (if c >= 0.0 { m } else { -m }) + offset
+                };
+                let v0 = level(0) as usize;
+                let v1 = level(1) as usize;
+                v0 * range + v1
+            };
+            add_bits!(index, &qu[i..i + 2]);
+            i += 2;
+        }
+        if i < n {
+            let mut index = 0usize;
+            for j in i..n {
+                let m = qu[j].min(maxval);
+                let c = band[j];
+                let level = if unsigned || c >= 0.0 { m } else { -m };
+                index = index * range + (level + offset) as usize;
+            }
+            for _ in (n - i)..2 {
+                index = index * range + offset as usize;
+            }
+            add_bits!(index, &qu[i..n]);
         }
     }
     bits
