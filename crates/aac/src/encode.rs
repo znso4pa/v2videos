@@ -2690,10 +2690,16 @@ fn write_band_powers(
             }
             w.put(u32::from(idx_tab[curidx]), u32::from(bit_tab[curidx]));
             if unsigned {
+                let mut sign_bits = 0u32;
+                let mut nbits = 0u32;
                 for j in 0..$dim {
                     if vecs[curidx * $dim + j] != 0 {
-                        w.put(u32::from(band[$base + j] < 0.0), 1);
+                        sign_bits = (sign_bits << 1) | u32::from(band[$base + j] < 0.0);
+                        nbits += 1;
                     }
+                }
+                if nbits != 0 {
+                    w.put(sign_bits, nbits);
                 }
             }
             if cb == CB_ESC {
@@ -2767,10 +2773,16 @@ fn write_band_powers(
         }
         w.put(u32::from(idx_tab[curidx]), u32::from(bit_tab[curidx]));
         if unsigned {
+            let mut sign_bits = 0u32;
+            let mut nbits = 0u32;
             for j in 0..dim {
                 if vecs[curidx * dim + j] != 0 {
-                    w.put(u32::from(band[base + j] < 0.0), 1);
+                    sign_bits = (sign_bits << 1) | u32::from(band[base + j] < 0.0);
+                    nbits += 1;
                 }
+            }
+            if nbits != 0 {
+                w.put(sign_bits, nbits);
             }
         }
         if cb == CB_ESC {
