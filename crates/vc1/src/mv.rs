@@ -13,7 +13,6 @@ use v2v_kernel::Result;
 use v2v_kernel::mc::mid_pred;
 
 use crate::decoder::Ctx;
-use crate::header::MvMode;
 
 /// B 帧的预测方向（上游 `BMV_TYPE_*`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,17 +55,8 @@ impl Ctx<'_, '_> {
         mv1: bool,
         mb_intra: bool,
     ) -> Result<()> {
-        // ⚠️ 只取**标量**，不要 `hdr.p.clone()`：`PFrameHeader` 里带着两张位平面
-        // （各一个 `Vec<u8>`），而这个函数**每个块**都进一次 —— 克隆一次就是一次
-        // malloc + 几 KB memcpy，实测占掉解码时间的 10% 上下。
-        let (qs, mixedmv_pic) = {
-            let p = self.hdr.p.as_ref().unwrap();
-            (
-                p.quarter_sample,
-                p.mv_mode == MvMode::MixedMv
-                    || (p.mv_mode == MvMode::IntensityComp && p.mv_mode2 == Some(MvMode::MixedMv)),
-            )
-        };
+        // 帧级标量从 Ctx 取（每帧只算一次），不再逐块解 `hdr.p` 的 enum。
+        let qs = self.quarter_sample;
         let (mut dmv_x, mut dmv_y) = (dmv_x, dmv_y);
         // 差分按**四分之一像素**为单位换算。
         if !qs {
@@ -88,14 +78,11 @@ impl Ctx<'_, '_> {
             return Ok(());
         }
 
-        // `mixedmv_pic` 在函数开头就算好了（见 `qs` 那段）。
-
         let a_valid = mby != 0 || (n == 2 || n == 3);
         let mut b_valid = a_valid;
         let c_valid = mbx != 0 || (n == 1 || n == 3);
         let off: isize;
         if mv1 {
-            let _ = mixedmv_pic;
             off = if mbx == self.mb_width - 1 { -1 } else { 2 };
             b_valid = b_valid && self.mb_width > 1;
         } else {
