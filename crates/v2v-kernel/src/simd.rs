@@ -606,6 +606,40 @@ mod neon {
         }
     }
 
+    /// 8 行 IDCT 输出：i32 夹到 0..255 再压成 u8；`add` 为 true 时加到已有像素上。
+    #[inline(always)]
+    pub unsafe fn idct_output_rows(
+        rows: *const i32,
+        dest: *mut u8,
+        stride: usize,
+        add: bool,
+    ) {
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let maxv = vdupq_n_s32(255);
+            for y in 0..8usize {
+                let sp = rows.add(y * 8);
+                let dp = dest.add(y * stride);
+                let lo0 = vld1q_s32(sp);
+                let hi0 = vld1q_s32(sp.add(4));
+                let (lo, hi) = if add {
+                    let d8 = vld1_u8(dp);
+                    let d16 = vmovl_u8(d8);
+                    let dlo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(d16)));
+                    let dhi = vreinterpretq_s32_u32(vmovl_high_u16(d16));
+                    (vaddq_s32(lo0, dlo), vaddq_s32(hi0, dhi))
+                } else {
+                    (lo0, hi0)
+                };
+                let lo = vminq_s32(vmaxq_s32(lo, zero), maxv);
+                let hi = vminq_s32(vmaxq_s32(hi, zero), maxv);
+                let s16 = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+                let u8x = vmovn_s16(s16);
+                vst1_u8(dp, vreinterpret_u8_s8(u8x));
+            }
+        }
+    }
+
     // ---- 半像素搬运（put_pixels 的 NEON 版）----
 
     /// 8 px 宽一行：半像素双抽头平均（`vhadd`/`vrhadd` 与标量公式逐位一致）。
@@ -771,6 +805,44 @@ pub fn fdct_llm_fast(pix: &[i32], stride: usize, out: &mut [i32; 64]) -> bool {
     }
     // SAFETY: 上面两条就是 NEON 版读写的全部前置条件；`out` 是定长 64 个 i32。
     unsafe { neon::fdct_llm(pix.as_ptr(), stride, out.as_mut_ptr()) };
+    true
+}
+
+/// NEON 8 行像素落盘（`idct_put`）。`dest` 不够 8 行 x 8 列时返回 false 交回标量。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn idct_put_rows(rows: &[[i32; 8]; 8], dest: &mut [u8], stride: usize) -> bool {
+    if stride < 8 || dest.len() < 7 * stride + 8 {
+        return false;
+    }
+    // SAFETY: 上面已确认 8 行的最大写偏移在 dest 内；rows 是定长 8x8。
+    unsafe {
+        neon::idct_output_rows(
+            rows.as_ptr().cast::<i32>(),
+            dest.as_mut_ptr(),
+            stride,
+            false,
+        );
+    }
+    true
+}
+
+/// NEON 8 行像素落盘（`idct_add`）。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn idct_add_rows(rows: &[[i32; 8]; 8], dest: &mut [u8], stride: usize) -> bool {
+    if stride < 8 || dest.len() < 7 * stride + 8 {
+        return false;
+    }
+    // SAFETY: 上面已确认 8 行的最大写偏移在 dest 内；rows 是定长 8x8。
+    unsafe {
+        neon::idct_output_rows(
+            rows.as_ptr().cast::<i32>(),
+            dest.as_mut_ptr(),
+            stride,
+            true,
+        );
+    }
     true
 }
 

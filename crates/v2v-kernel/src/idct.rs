@@ -304,6 +304,19 @@ fn idct_col8(c: &[i16; 8]) -> [i32; 8] {
 /// `block` 是**反量化后**的系数（扫描序已还原到自然序）。
 pub fn idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
     let rows = idct_pass(block);
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    if crate::simd::idct_put_rows(&rows, dest, stride) {
+        return;
+    }
+    idct_put_scalar_rows(&rows, dest, stride);
+}
+
+/// `idct_put` 的标量写回（也是 NEON 版的逐位 oracle）。
+#[cfg_attr(
+    all(feature = "unsafe-kernels", target_arch = "aarch64"),
+    allow(dead_code)
+)]
+fn idct_put_scalar_rows(rows: &[[i32; 8]; 8], dest: &mut [u8], stride: usize) {
     for (row, vals) in dest.chunks_mut(stride).take(8).zip(rows.iter()) {
         let d: &mut [u8; 8] = (&mut row[..8]).try_into().unwrap();
         for x in 0..8 {
@@ -317,6 +330,19 @@ pub fn idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
 /// 即 `dest = clip(dest + (x >> COL_SHIFT))`。
 pub fn idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
     let rows = idct_pass(block);
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    if crate::simd::idct_add_rows(&rows, dest, stride) {
+        return;
+    }
+    idct_add_scalar_rows(&rows, dest, stride);
+}
+
+/// `idct_add` 的标量写回（也是 NEON 版的逐位 oracle）。
+#[cfg_attr(
+    all(feature = "unsafe-kernels", target_arch = "aarch64"),
+    allow(dead_code)
+)]
+fn idct_add_scalar_rows(rows: &[[i32; 8]; 8], dest: &mut [u8], stride: usize) {
     for (row, vals) in dest.chunks_mut(stride).take(8).zip(rows.iter()) {
         let d: &mut [u8; 8] = (&mut row[..8]).try_into().unwrap();
         for x in 0..8 {
@@ -612,6 +638,35 @@ mod tests {
             assert_eq!(mask_n, mask_s, "mask round={round}");
             assert_eq!(a, b, "round={round}");
         }
+    }
+
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    #[test]
+    fn neon_put_and_add_match_scalar_rows() {
+        let mut state = 0x7f4a_7c15_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let mut block = [0i16; 64];
+        for c in block.iter_mut() {
+            *c = next() as i16;
+        }
+        let rows = idct_pass(&mut block);
+        let mut base = vec![0u8; 24 * 24];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = (i * 37 % 253) as u8;
+        }
+        let mut got_put = base.clone();
+        let mut want_put = base.clone();
+        crate::simd::idct_put_rows(&rows, &mut got_put, 24);
+        idct_put_scalar_rows(&rows, &mut want_put, 24);
+        assert_eq!(got_put, want_put);
+        let mut got_add = base.clone();
+        let mut want_add = base.clone();
+        crate::simd::idct_add_rows(&rows, &mut got_add, 24);
+        idct_add_scalar_rows(&rows, &mut want_add, 24);
+        assert_eq!(got_add, want_add);
     }
 
     #[test]
