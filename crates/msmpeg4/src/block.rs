@@ -222,10 +222,10 @@ pub fn decode_ac(
                 // ffmpeg 能解的流拒掉。
                 break;
             }
-            block[scan[i as usize] as usize] = level as i16;
+            block[(scan[(i as usize) & 63] & 63) as usize] = level as i16;
             break;
         }
-        block[scan[i as usize] as usize] = level as i16;
+        block[(scan[(i as usize) & 63] & 63) as usize] = level as i16;
     }
 
     Ok(())
