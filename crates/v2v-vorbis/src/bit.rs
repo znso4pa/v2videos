@@ -62,6 +62,27 @@ impl<'a> BitReader<'a> {
     /// 每次最多补 8 个字节，所以之后连续 56 次 `read(1)` 都不会再进这个循环。
     #[inline]
     fn refill(&mut self) {
+        // 数据还够 8 字节时，一次非对齐 64 位读把窗口补满：能装几个整字节
+        // 由剩余位决定（`nbits + 8·take >= 57`），只把前 `take` 字节或进窗口。
+        // 比逐字节循环省掉 6~8 轮移位/或/边界检查。
+        let avail = self.data.len() - self.next_byte;
+        if avail >= 8 && self.nbits <= 56 {
+            let take = ((64 - self.nbits as usize) / 8).min(8);
+            let raw = u64::from_le_bytes(
+                self.data[self.next_byte..self.next_byte + 8].try_into().unwrap(),
+            );
+            let bits = take * 8;
+            if bits == 64 {
+                self.buf = raw;
+                self.nbits = 64;
+            } else {
+                let mask = (1u64 << bits) - 1;
+                self.buf |= (raw & mask) << self.nbits;
+                self.nbits += bits as u32;
+            }
+            self.next_byte += take;
+            return;
+        }
         while self.nbits <= 56 && self.next_byte < self.data.len() {
             self.buf |= u64::from(self.data[self.next_byte]) << self.nbits;
             self.next_byte += 1;
