@@ -272,16 +272,13 @@ fn scale_plane_tapped(
 
 /// 恰好 2× 放大的双线性（两个方向都是）。与通用路径逐位等价：
 /// `d = 2i` 的权重是 `(1/4, 3/4)`，`d = 2i+1` 是 `(3/4, 1/4)`。
+///
+/// 垂直方向用三行 `u16` 环形缓冲（上/中/下），不再落整幅中间平面。
 fn scale_plane_bilinear_2x(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
-    let dw = sw * 2;
-    let dh = sh * 2;
-    let mut mid = vec![0u16; dw * sh];
-    for y in 0..sh {
-        let row = &src[y * sw..(y + 1) * sw];
-        let dst = &mut mid[y * dw..(y + 1) * dw];
+    fn h_row(row: &[u8], dst: &mut [u16]) {
         let (pairs, _) = dst.as_chunks_mut::<2>();
-        let prevs = std::iter::once(row[0]).chain(row[..sw - 1].iter().copied());
-        let nexts = row[1..].iter().copied().chain(std::iter::once(row[sw - 1]));
+        let prevs = std::iter::once(row[0]).chain(row[..row.len() - 1].iter().copied());
+        let nexts = row[1..].iter().copied().chain(std::iter::once(row[row.len() - 1]));
         for ((pair, &cur), (prev, next)) in pairs
             .iter_mut()
             .zip(row.iter())
@@ -291,25 +288,39 @@ fn scale_plane_bilinear_2x(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
             pair[1] = u16::from(cur) * 192 + u16::from(next) * 64;
         }
     }
+
+    let dw = sw * 2;
+    let dh = sh * 2;
+    let mut r_up = vec![0u16; dw];
+    let mut r_cur = vec![0u16; dw];
+    let mut r_dn = vec![0u16; dw];
+    h_row(&src[..sw], &mut r_up);
+    h_row(&src[..sw], &mut r_cur);
+    if sh > 1 {
+        h_row(&src[sw..2 * sw], &mut r_dn);
+    } else {
+        r_dn.copy_from_slice(&r_cur);
+    }
     let mut out = vec![0u8; dw * dh];
     for j in 0..sh {
-        let up = if j > 0 { j - 1 } else { 0 };
-        let down = if j + 1 < sh { j + 1 } else { j };
-        let up_row = &mid[up * dw..(up + 1) * dw];
-        let cur_row = &mid[j * dw..(j + 1) * dw];
-        let down_row = &mid[down * dw..(down + 1) * dw];
         let (even_row, rest) = out[2 * j * dw..].split_at_mut(dw);
         let odd_row = &mut rest[..dw];
-        for (((eo, oo), &cur), (&u, &d)) in even_row
+        for (((eo, oo), &up), (&cur, &down)) in even_row
             .iter_mut()
             .zip(odd_row.iter_mut())
-            .zip(cur_row.iter())
-            .zip(up_row.iter().zip(down_row.iter()))
+            .zip(r_up.iter())
+            .zip(r_cur.iter().zip(r_dn.iter()))
         {
-            let su = 16384 * u32::from(u) + 49152 * u32::from(cur);
-            let sd = 49152 * u32::from(cur) + 16384 * u32::from(d);
+            let su = 16384 * u32::from(up) + 49152 * u32::from(cur);
+            let sd = 49152 * u32::from(cur) + 16384 * u32::from(down);
             *eo = ((su + (1 << 23)) >> 24) as u8;
             *oo = ((sd + (1 << 23)) >> 24) as u8;
+        }
+        if j + 1 < sh {
+            std::mem::swap(&mut r_up, &mut r_cur);
+            std::mem::swap(&mut r_cur, &mut r_dn);
+            let next = (j + 2).min(sh - 1);
+            h_row(&src[next * sw..(next + 1) * sw], &mut r_dn);
         }
     }
     out
