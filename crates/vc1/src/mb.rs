@@ -133,10 +133,10 @@ fn dc_rescale(v: i32, q2: i32, dqscale_index: i32) -> i32 {
 
 /// `vc1_decode_ac_coeff()`：解一个 AC 系数（`(last, run, level)`）。
 ///
-/// 热路径（非 escape）内联进来：每个块都要调用几十次，参数里的 VLC / 派生表
-/// 由调用方按块提前取好，省掉逐系数一次 `OnceLock` + 表头下标与边界检查。
-/// escape 分支很少走，单独冷函数，避免把热路径撑大而阻止内联。
-#[inline(always)]
+/// 热路径已经由 `ac::decode_cached` 走了；这里只剩 escape / 尾部不足 / 未定义前缀
+/// 这类冷路，所以标成冷函数、不内联 —— 别把每个系数循环的代码撑大。
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decode_ac_coeff(
     r: &mut BitReader<'_>,
@@ -261,25 +261,13 @@ fn get_unary(r: &mut BitReader<'_>, stop: u32, len: u32) -> Result<u32> {
 /// 从本地位缓存解一个 AC 系数；escape / 尾部不足 24 位时交回 `BitReader` 慢路径。
 macro_rules! next_ac {
     ($self:expr, $table:expr, $vlc:expr, $cs:expr, $last_sym:expr, $idx_dec:expr, $last_decode:expr, $esc59:expr, $c:expr) => {{
-        if $c.bits_left() >= 24 {
-            if let Some(v) = crate::ac::decode_cached($table, &mut $c) {
-                v
-            } else {
-                $self.r.set_pos($c.pos());
-                let v = decode_ac_coeff(
-                    &mut $self.r,
-                    $vlc,
-                    $cs,
-                    $last_sym,
-                    $idx_dec,
-                    $last_decode,
-                    &mut $self.esc3_level_length,
-                    &mut $self.esc3_run_length,
-                    $esc59,
-                )?;
-                $c = crate::ac::BitCache::new($self.r.data(), $self.r.bit_pos());
-                v
-            }
+        let fast = if $c.bits_left() >= 24 {
+            crate::ac::decode_cached($table, &mut $c)
+        } else {
+            None
+        };
+        if let Some(v) = fast {
+            v
         } else {
             $self.r.set_pos($c.pos());
             let v = decode_ac_coeff(
