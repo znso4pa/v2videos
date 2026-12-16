@@ -223,12 +223,17 @@ pub fn yuv420p_to_nv12(frame: &Frame) -> Result<Vec<u8>> {
     if frame.y.len() < w * h || frame.u.len() < cw * ch || frame.v.len() < cw * ch {
         return Err(Error::Bad("平面长度与宽高不符（不是 4:2:0）"));
     }
-    let mut out = Vec::with_capacity(w * h + 2 * cw * ch);
+    let (yn, cn) = (w * h, cw * ch);
+    let mut out = vec![0u8; yn + 2 * cn];
     // 只取可见的 `w * h` —— 平面尾部可能有 16 对齐补出来的行。
-    out.extend_from_slice(&frame.y[..w * h]);
-    for i in 0..cw * ch {
-        out.push(frame.u[i]);
-        out.push(frame.v[i]);
+    out[..yn].copy_from_slice(&frame.y[..yn]);
+    let (uv, _) = out[yn..].as_chunks_mut::<2>();
+    for (pair, (&uu, &vv)) in uv
+        .iter_mut()
+        .zip(frame.u[..cn].iter().zip(frame.v[..cn].iter()))
+    {
+        pair[0] = uu;
+        pair[1] = vv;
     }
     Ok(out)
 }
