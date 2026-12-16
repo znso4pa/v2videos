@@ -20,7 +20,8 @@ pub(crate) const AC_LUT_BITS: u32 = 11;
 pub(crate) struct AcTable {
     /// 2^11 个槽：`0` = 长码 / 未定义（走前缀树）；否则低 5 位码长、
     /// bit5 = escape、bit6 = last、bits7..13 = run、bits13..21 = level。
-    slots: Vec<u32>,
+    /// 定长 `Box<[u32; N]>`：下标上界写在类型里，逐系数查表不再有边界检查。
+    slots: Box<[u32; 1 << AC_LUT_BITS]>,
     /// 前缀树：`> 0` 子节点下标，`< 0` 叶子（符号 = `-值 - 1`），`0` 未定义。
     nodes: Vec<[i32; 2]>,
     /// 每个符号的合并信息：bit0 = last、bits1..7 = run、bits7..15 = level。
@@ -38,7 +39,7 @@ impl AcTable {
 
         let mut nodes: Vec<[i32; 2]> = vec![[0, 0]];
         let mut info = vec![0u32; size];
-        let mut slots = vec![0u32; 1usize << AC_LUT_BITS];
+        let mut slots = Box::new([0u32; 1 << AC_LUT_BITS]);
 
         for sym in 0..size {
             let e = src[sym];
