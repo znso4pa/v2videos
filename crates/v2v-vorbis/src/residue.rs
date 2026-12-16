@@ -125,10 +125,24 @@ impl Residue {
                 let mut one: [&mut [f32]; 1] = [flat.as_mut_slice()];
                 self.decode_core(bit, codebooks, &mut one, &[false], scratch)?;
             }
-            for j in 0..ch {
-                let dst = &mut views[j];
-                for i in 0..n {
-                    dst[i] = flat[i * ch + j];
+            match ch {
+                1 => views[0][..n].copy_from_slice(&flat[..n]),
+                2 => {
+                    let (left, right) = views.split_at_mut(1);
+                    let d0 = &mut left[0][..n];
+                    let d1 = &mut right[0][..n];
+                    for (i, pair) in flat.chunks_exact(2).take(n).enumerate() {
+                        d0[i] = pair[0];
+                        d1[i] = pair[1];
+                    }
+                }
+                _ => {
+                    for j in 0..ch {
+                        let dst = &mut views[j];
+                        for (i, chunk) in flat.chunks_exact(ch).take(n).enumerate() {
+                            dst[i] = chunk[j];
+                        }
+                    }
                 }
             }
             scratch.flat = flat;
