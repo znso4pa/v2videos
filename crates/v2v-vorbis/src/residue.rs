@@ -190,6 +190,59 @@ impl Residue {
         }
         let classifications_per_vector = self.classifications as u32;
 
+        // 单声道（含 type 2 解交织后的那条长向量）：去掉逐声道的循环与下标乘法。
+        if ch == 1 {
+            if do_not_decode[0] {
+                return Ok(());
+            }
+            let Scratch { classifications, partition, .. } = scratch;
+            classifications.clear();
+            classifications.resize(partitions, 0);
+            let classbook = &codebooks[self.classbook];
+            let v = &mut views[0];
+            for pass in 0..8 {
+                if self.pass_mask & (1 << pass) == 0 {
+                    continue;
+                }
+                let mut partition_count = 0usize;
+                while partition_count < partitions {
+                    if pass == 0 {
+                        let t = classbook.decode_scalar(bit)? as u32;
+                        unpack_classifications(
+                            t,
+                            classwords,
+                            classifications_per_vector,
+                            partitions,
+                            partition_count,
+                            classifications,
+                        );
+                    }
+                    for _ in 0..classwords {
+                        if partition_count >= partitions {
+                            break;
+                        }
+                        let vqclass = classifications[partition_count] as usize;
+                        let vqbook = self.books[vqclass][pass];
+                        if vqbook >= 0 {
+                            let offset = begin + partition_count * self.partition_size;
+                            let book = &codebooks[vqbook as usize];
+                            decode_partition(
+                                self.kind,
+                                book,
+                                bit,
+                                v,
+                                offset,
+                                self.partition_size,
+                                partition,
+                            )?;
+                        }
+                        partition_count += 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // 分类号按「声道 × 分区」排成一条，免得每包分配 `Vec<Vec<u8>>`。
         let Scratch { classifications, partition, .. } = scratch;
         let need = ch * partitions;
