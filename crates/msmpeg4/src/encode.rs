@@ -488,6 +488,10 @@ impl Encoder {
         // cbp 位为 0 的块不会被位流/重建读取，可以留着上一宏块的旧值。
         let mut qb = [[0i32; 64]; 6];
         let mut qb_intra = [[0i32; 64]; 6];
+        // 残差 / DCT 系数 scratch：整帧复用 —— 每块 gather 写满 64 项、`fdct*` 也写满
+        // 64 项，所以不用每块重新清零（原来声明在 `n` 循环里，一块一次 512B 清零）。
+        let mut res = [0i32; 64];
+        let mut coef = [0i32; 64];
         for mby in 0..mb_h {
             let first_slice_line = mby == 0;
             for mbx in 0..mb_w {
@@ -505,7 +509,6 @@ impl Encoder {
                 // ---- 帧间路径：残差 → 正向 DCT → 量化 → cbp ----
                 let mut cbp = 0u32;
                 for n in 0..6usize {
-                    let mut res = [0i32; 64];
                     let mut diff_or = 0u8;
                     if n < 4 {
                         let ox = mbx * 16 + (n & 1) * 8;
@@ -545,7 +548,6 @@ impl Encoder {
                     if diff_or == 0 {
                         continue;
                     }
-                    let mut coef = [0i32; 64];
                     fdct_i(&res, 8, &mut coef);
                     let blk = &mut qb[n];
                     let mut has = false;
@@ -609,7 +611,6 @@ impl Encoder {
                         let luma = n < 4;
                         let dc_div = if luma { &y_dc_div } else { &c_dc_div };
                         let (plane, stride, px, py) = block_at(y, u, v, pw, mbx, mby, n);
-                        let mut coef = [0i32; 64];
                         fdct(&plane[py * stride + px..], stride, &mut coef);
                         let blk = &mut qb_intra[n];
                         blk[0] = dc_div.div_pos(coef[0]);
@@ -1290,7 +1291,7 @@ fn write_ac(w: &mut BitWriter, rl: &RlTable, block: &[i32; 64], intra: bool, run
     let mut last_non_zero = start as i32 - 1;
 
     for i in start..=last_index {
-        let level = block[ZIGZAG[i] as usize];
+        let level = block[(ZIGZAG[i] & 63) as usize];
         if level == 0 {
             continue;
         }
