@@ -147,18 +147,26 @@ impl ChannelSynth {
             self.block.resize(n, 0.0);
         }
         plan.apply(coefs, &mut self.block);
-        for (s, w) in self.block.iter_mut().zip(&window.samples) {
-            *s *= w;
-        }
         self.overlap_add(window, out);
     }
 
-    /// 把 `self.block`（**已经乘过窗**）叠进 `out`，`out` 里是本块完成的区间。
+    /// 把 `self.block`（**原始 IMDCT 输出**）乘窗后叠进 `out`，`out` 里是本块完成的区间。
+    ///
+    /// 乘窗不再单独扫一遍 `block`：叠进 `out` 的和存进 `pending` 的各乘一次，
+    /// 比「写回 block 一遍、再读一遍」少一整趟 n 个 f32 的读写。
     fn overlap_add(&mut self, window: &Window, out: &mut Vec<f32>) {
         let n = self.block.len();
+        debug_assert_eq!(window.samples.len(), n);
         if !self.primed {
             self.pending.clear();
-            self.pending.extend_from_slice(&self.block[n / 2..]);
+            self.pending.resize(n - n / 2, 0.0);
+            for (d, (&b, &w)) in self
+                .pending
+                .iter_mut()
+                .zip(self.block[n / 2..].iter().zip(&window.samples[n / 2..]))
+            {
+                *d = b * w;
+            }
             self.prev_n = n;
             self.primed = true;
             out.clear();
@@ -178,18 +186,34 @@ impl ChannelSynth {
         // `[keep, out_len)` 上一轮留的是旧内容，必须清零：下面是对它做 `+=`。
         out[keep..].fill(0.0);
 
-        // 当前块：`cur[i]` 落在输出下标 `i + Np/4 - N/4`。只加窗口非零的那一段，
-        // 越界的部分直接丢掉（流不合法时也不至于 panic）。
+        // 当前块：`cur[i]` 落在输出下标 `i + Np/4 - N/4`。只加窗口非零且在输出区间内
+        // 的那一段 —— 先把左右边界算出来，内层就不用逐样本判 `j` 的上下界。
         let shift = np as isize / 4 - n as isize / 4;
-        for i in window.left_start..window.right_start.min(n) {
-            let j = i as isize + shift;
-            if j >= 0 && (j as usize) < out_len {
-                out[j as usize] += self.block[i];
+        let src_lo = window.left_start as isize;
+        let src_hi = window.right_start.min(n) as isize;
+        let lo = src_lo.max(-shift).max(0);
+        let hi = src_hi.min(out_len as isize - shift);
+        if lo < hi {
+            let s = lo as usize;
+            let e = hi as usize;
+            let dst_start = (lo + shift) as usize;
+            let dst = &mut out[dst_start..dst_start + (e - s)];
+            let src = &self.block[s..e];
+            let win = &window.samples[s..e];
+            for (d, (&b, &w)) in dst.iter_mut().zip(src.iter().zip(win)) {
+                *d += b * w;
             }
         }
 
         self.pending.clear();
-        self.pending.extend_from_slice(&self.block[n / 2..]);
+        self.pending.resize(n - n / 2, 0.0);
+        for (d, (&b, &w)) in self
+            .pending
+            .iter_mut()
+            .zip(self.block[n / 2..].iter().zip(&window.samples[n / 2..]))
+        {
+            *d = b * w;
+        }
         self.prev_n = n;
     }
 }
