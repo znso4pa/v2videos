@@ -462,25 +462,29 @@ fn f32_to_s16(x: f32) -> i16 {
 pub fn planar_to_s16(planar: &[Vec<f32>]) -> Vec<i16> {
     let ch = planar.len();
     let n = planar.first().map(|v| v.len()).unwrap_or(0);
-    let mut out = Vec::with_capacity(n * ch);
+    let mut out = vec![0i16; n * ch];
     match ch {
         1 => {
             let a = &planar[0];
-            out.extend(a.iter().map(|&x| f32_to_s16(x)));
+            for (d, &x) in out.iter_mut().zip(a) {
+                *d = f32_to_s16(x);
+            }
         }
         2 => {
             let a = &planar[0];
-            let b = &planar[1];
-            for i in 0..n {
-                out.push(f32_to_s16(a[i]));
-                out.push(f32_to_s16(b[i]));
+            let b = &planar[1][..n];
+            let mut chunks = out.chunks_exact_mut(2);
+            for (d, (&x, &y)) in chunks.by_ref().zip(a.iter().zip(b)) {
+                d[0] = f32_to_s16(x);
+                d[1] = f32_to_s16(y);
             }
         }
         0 => {}
         _ => {
-            for i in 0..n {
-                for v in planar.iter() {
-                    out.push(f32_to_s16(v[i]));
+            let mut chunks = out.chunks_exact_mut(ch);
+            for (i, d) in chunks.by_ref().enumerate() {
+                for (j, v) in planar.iter().enumerate() {
+                    d[j] = f32_to_s16(v[i]);
                 }
             }
         }
