@@ -70,13 +70,18 @@ pub fn yuv444_to_rgb24(y: &[u8], u: &[u8], v: &[u8], w: usize, h: usize) -> Resu
         return Err(Error::Bad("4:4:4 平面长度不足"));
     }
     let mut out = vec![0u8; n * 3];
-    for i in 0..n {
-        let yy = (i32::from(y[i]) - 16) * COEF_Y;
-        let uu = i32::from(u[i]) - 128;
-        let vv = i32::from(v[i]) - 128;
-        out[i * 3] = clamp_u8((yy + COEF_RV * vv + 32768) >> 16);
-        out[i * 3 + 1] = clamp_u8((yy + COEF_GU * uu + COEF_GV * vv + 32768) >> 16);
-        out[i * 3 + 2] = clamp_u8((yy + COEF_BU * uu + 32768) >> 16);
+    let (px, _) = out.as_chunks_mut::<3>();
+    for ((o, &yv), (&uv, &vv)) in px
+        .iter_mut()
+        .zip(y[..n].iter())
+        .zip(u[..n].iter().zip(v[..n].iter()))
+    {
+        let yy = (i32::from(yv) - 16) * COEF_Y;
+        let uu = i32::from(uv) - 128;
+        let vv = i32::from(vv) - 128;
+        o[0] = clamp_u8((yy + COEF_RV * vv + 32768) >> 16);
+        o[1] = clamp_u8((yy + COEF_GU * uu + COEF_GV * vv + 32768) >> 16);
+        o[2] = clamp_u8((yy + COEF_BU * uu + 32768) >> 16);
     }
     Ok(out)
 }
@@ -90,14 +95,20 @@ pub fn rgb24_to_yuv444(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<u8>, Vec<u
     let mut y = vec![0u8; n];
     let mut u = vec![0u8; n];
     let mut v = vec![0u8; n];
-    for i in 0..n {
-        let r = i32::from(rgb[i * 3]);
-        let g = i32::from(rgb[i * 3 + 1]);
-        let b = i32::from(rgb[i * 3 + 2]);
+    let (px, _) = rgb[..n * 3].as_chunks::<3>();
+    for (((yo, uo), vo), &[rv, gv, bv]) in y
+        .iter_mut()
+        .zip(u.iter_mut())
+        .zip(v.iter_mut())
+        .zip(px.iter())
+    {
+        let r = i32::from(rv);
+        let g = i32::from(gv);
+        let b = i32::from(bv);
         // 常数项也放进定点里（`16 << 16`），这样只有一次舍入。
-        y[i] = clamp_u8(((16 << 16) + R2Y_R * r + R2Y_G * g + R2Y_B * b + 32768) >> 16);
-        u[i] = clamp_u8(((128 << 16) + R2U_R * r + R2U_G * g + R2U_B * b + 32768) >> 16);
-        v[i] = clamp_u8(((128 << 16) + R2V_R * r + R2V_G * g + R2V_B * b + 32768) >> 16);
+        *yo = clamp_u8(((16 << 16) + R2Y_R * r + R2Y_G * g + R2Y_B * b + 32768) >> 16);
+        *uo = clamp_u8(((128 << 16) + R2U_R * r + R2U_G * g + R2U_B * b + 32768) >> 16);
+        *vo = clamp_u8(((128 << 16) + R2V_R * r + R2V_G * g + R2V_B * b + 32768) >> 16);
     }
     Ok((y, u, v))
 }
