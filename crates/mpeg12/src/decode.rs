@@ -543,16 +543,6 @@ fn decode_rl(r: &mut BitReader, table: &[RlEntry]) -> Option<usize> {
     None
 }
 
-/// P 帧 `macroblock_type`。
-fn decode_p_mb_type(r: &mut BitReader) -> Option<usize> {
-    decode_lut(r, p_mb_type_lut())
-}
-
-/// B 帧 `macroblock_type`。
-fn decode_b_mb_type(r: &mut BitReader) -> Option<usize> {
-    decode_lut(r, b_mb_type_lut())
-}
-
 /// zigzag 扫描顺序 → 光栅下标。
 ///
 /// 码流里的系数按 zigzag 顺序排列，而量化矩阵与系数数组都是光栅顺序，
@@ -1484,10 +1474,10 @@ fn sign_extend(val: i32, bits: u32) -> i32 {
 /// 把它们当成「增量 34 / 35 / 36」会让位游标整体错位 —— 症状是解到某一片时
 /// `coded_block_pattern` 的 VLC 突然解不出来。实测 MPEG-1 的 B 帧末行必现
 /// （那里正好是一长串跳过宏块 + escape）。
-fn decode_mb_increment(r: &mut BitReader) -> Option<isize> {
+fn decode_mb_increment(r: &mut BitReader, lut: &VlcLut) -> Option<isize> {
     let mut total = 0isize;
     loop {
-        match decode_lut(r, mb_addr_lut())? {
+        match decode_lut(r, lut)? {
             33 => total += 33,
             34 => {}
             35 => return None,
@@ -1496,8 +1486,8 @@ fn decode_mb_increment(r: &mut BitReader) -> Option<isize> {
     }
 }
 
-fn decode_motion(r: &mut BitReader, fcode: u32, pred: i32) -> Option<i32> {
-    let code = decode_lut(r, mv_code_lut())? as i32;
+fn decode_motion(r: &mut BitReader, lut: &VlcLut, fcode: u32, pred: i32) -> Option<i32> {
+    let code = decode_lut(r, lut)? as i32;
     if code == 0 {
         return Some(pred);
     }
@@ -1844,6 +1834,9 @@ fn decode_i_frame_into(
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let mut decoded_slices = 0usize;
+    let mb_addr = mb_addr_lut();
+    let dc_lum = dc_lum_lut();
+    let dc_chroma = dc_chroma_lut();
     let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
@@ -1885,7 +1878,7 @@ fn decode_i_frame_into(
             // 宏块头单独计时 —— **叶子桶**，不包住块循环。
             // （包住就会把子桶的开销全算进「其余」，那正是上一版拿余数当目标的原因。）
             let g = prof::on().then(|| prof::Guard::new(prof::MB_HDR));
-            let Some(increment) = decode_mb_increment(&mut r) else {
+            let Some(increment) = decode_mb_increment(&mut r, mb_addr) else {
                 break;
             };
             mb_index += increment;
@@ -1931,7 +1924,7 @@ fn decode_i_frame_into(
             let quant = Quant::new(scale, sequence.mpeg2_stream(), non_linear, precision);
             drop(g); // 宏块头到此为止；下面都是叶子桶
             for block in 0..mb_blocks {
-                let dc_lut = if block < 4 { dc_lum_lut() } else { dc_chroma_lut() };
+                let dc_lut = if block < 4 { dc_lum } else { dc_chroma };
                 let component = if block < 4 { 0 } else { (block - 4) % 2 + 1 };
                 let coeffs = decode_intra_block(
                     &mut r,
@@ -2221,6 +2214,12 @@ fn decode_p_frame_into(
         None => (picture.forward_f_code, picture.forward_f_code),
     };
     let mut decoded_slices = 0usize;
+    let mb_addr = mb_addr_lut();
+    let p_mb_lut = p_mb_type_lut();
+    let mb_pattern = mb_pattern_lut();
+    let mv_lut = mv_code_lut();
+    let dc_lum = dc_lum_lut();
+    let dc_chroma = dc_chroma_lut();
     let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
@@ -2261,7 +2260,7 @@ fn decode_p_frame_into(
             // 宏块头单独计时 —— **叶子桶**，不包住块循环。
             // （包住就会把子桶的开销全算进「其余」，那正是上一版拿余数当目标的原因。）
             let g = prof::on().then(|| prof::Guard::new(prof::MB_HDR));
-            let Some(increment) = decode_mb_increment(&mut r) else {
+            let Some(increment) = decode_mb_increment(&mut r, mb_addr) else {
                 break;
             };
             let previous = mb_index;
@@ -2284,7 +2283,7 @@ fn decode_p_frame_into(
             let mb_row = mb_index as usize / mb_w;
 
             // slice 末尾的填充位可能凑出一个无效的 mb_type —— 当作本 slice 结束。
-            let Some(entry) = decode_p_mb_type(&mut r) else { break; };
+            let Some(entry) = decode_lut(&mut r, p_mb_lut) else { break; };
             let mb = P_MB_TYPE[entry];
 
             // MPEG-2 隔行：帧内读 interlaced_dct；零矢量只读 interlaced_dct；
@@ -2353,7 +2352,7 @@ fn decode_p_frame_into(
             if mb.intra {
                 last_mv_f = [[0, 0], [0, 0]];
                 for block in 0..mb_blocks {
-                    let dc_lut = if block < 4 { dc_lum_lut() } else { dc_chroma_lut() };
+                    let dc_lut = if block < 4 { dc_lum } else { dc_chroma };
                     let component = if block < 4 { 0 } else { (block - 4) % 2 + 1 };
                     let coeffs = decode_intra_block(
                         &mut r,
@@ -2391,11 +2390,11 @@ fn decode_p_frame_into(
                                     .map_err(|_| {
                                         DecodeError::new("field_select", r.bit_pos(), column as i64)
                                     })? as u8;
-                                let x = decode_motion(&mut r, fcode_h, last_mv_f[j][0]).ok_or_else(
+                                let x = decode_motion(&mut r, mv_lut, fcode_h, last_mv_f[j][0]).ok_or_else(
                                     || DecodeError::new("mv_x", r.bit_pos(), column as i64),
                                 )?;
                                 last_mv_f[j][0] = x;
-                                let y = decode_motion(&mut r, fcode_v, last_mv_f[j][1] >> 1)
+                                let y = decode_motion(&mut r, mv_lut, fcode_v, last_mv_f[j][1] >> 1)
                                     .ok_or_else(|| {
                                         DecodeError::new("mv_y", r.bit_pos(), column as i64)
                                     })?;
@@ -2403,9 +2402,9 @@ fn decode_p_frame_into(
                                 mv_f[j] = [x, y];
                             }
                         } else {
-                            let x = decode_motion(&mut r, fcode_h, last_mv_f[0][0])
+                            let x = decode_motion(&mut r, mv_lut, fcode_h, last_mv_f[0][0])
                                 .ok_or_else(|| DecodeError::new("mv_x", r.bit_pos(), column as i64))?;
-                            let y = decode_motion(&mut r, fcode_v, last_mv_f[0][1])
+                            let y = decode_motion(&mut r, mv_lut, fcode_v, last_mv_f[0][1])
                                 .ok_or_else(|| DecodeError::new("mv_y", r.bit_pos(), column as i64))?;
                             last_mv_f[0] = [x, y];
                             last_mv_f[1] = [x, y];
@@ -2421,23 +2420,23 @@ fn decode_p_frame_into(
                                 .map_err(|_| {
                                     DecodeError::new("field_select", r.bit_pos(), column as i64)
                                 })? as u8;
-                            let x = decode_motion(&mut r, fcode_h, last_mv_f[0][0])
+                            let x = decode_motion(&mut r, mv_lut, fcode_h, last_mv_f[0][0])
                                 .ok_or_else(|| DecodeError::new("mv_x", r.bit_pos(), column as i64))?;
                             last_mv_f[0][0] = x;
-                            let y = decode_motion(&mut r, fcode_v, last_mv_f[0][1])
+                            let y = decode_motion(&mut r, mv_lut, fcode_v, last_mv_f[0][1])
                                 .ok_or_else(|| DecodeError::new("mv_y", r.bit_pos(), column as i64))?;
                             last_mv_f[0][1] = y;
                             last_mv_f[1] = [x, y];
                             mv_f[0] = [x, y];
                             mv_f[1] = [x, y];
                         } else if motion_type == 3 {
-                            let mx = decode_motion(&mut r, fcode_h, last_mv_f[0][0])
+                            let mx = decode_motion(&mut r, mv_lut, fcode_h, last_mv_f[0][0])
                                 .ok_or_else(|| DecodeError::new("mv_x", r.bit_pos(), column as i64))?;
                             last_mv_f[0][0] = mx;
                             last_mv_f[1][0] = mx;
                             let dmx = decode_dmv(&mut r)
                                 .ok_or_else(|| DecodeError::new("dmv_x", r.bit_pos(), column as i64))?;
-                            let my = decode_motion(&mut r, fcode_v, last_mv_f[0][1])
+                            let my = decode_motion(&mut r, mv_lut, fcode_v, last_mv_f[0][1])
                                 .ok_or_else(|| DecodeError::new("mv_y", r.bit_pos(), column as i64))?;
                             last_mv_f[0][1] = my;
                             last_mv_f[1][1] = my;
@@ -2451,9 +2450,9 @@ fn decode_p_frame_into(
                             ];
                             dmv = true;
                         } else {
-                            let x = decode_motion(&mut r, fcode_h, last_mv_f[0][0])
+                            let x = decode_motion(&mut r, mv_lut, fcode_h, last_mv_f[0][0])
                                 .ok_or_else(|| DecodeError::new("mv_x", r.bit_pos(), column as i64))?;
-                            let y = decode_motion(&mut r, fcode_v, last_mv_f[0][1])
+                            let y = decode_motion(&mut r, mv_lut, fcode_v, last_mv_f[0][1])
                                 .ok_or_else(|| DecodeError::new("mv_y", r.bit_pos(), column as i64))?;
                             last_mv_f[0] = [x, y];
                             last_mv_f[1] = [x, y];
@@ -2477,7 +2476,7 @@ fn decode_p_frame_into(
             dc_predictor = [0i32; 3];
 
             let cbp = if mb.coded {
-                let base = decode_lut(&mut r, mb_pattern_lut())
+                let base = decode_lut(&mut r, mb_pattern)
                     .ok_or_else(|| DecodeError::new("cbp", r.bit_pos(), column as i64))?
                     as u32;
                 if mb_blocks > 6 {
@@ -2867,6 +2866,12 @@ fn decode_b_frame_into(
         None => (fcode_f, fcode_f, fcode_b, fcode_b),
     };
     let mut decoded_slices = 0usize;
+    let mb_addr = mb_addr_lut();
+    let b_mb_lut = b_mb_type_lut();
+    let mb_pattern = mb_pattern_lut();
+    let mv_lut = mv_code_lut();
+    let dc_lum = dc_lum_lut();
+    let dc_chroma = dc_chroma_lut();
     let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
@@ -2908,7 +2913,7 @@ fn decode_b_frame_into(
             // 宏块头单独计时 —— **叶子桶**，不包住块循环。
             // （包住就会把子桶的开销全算进「其余」，那正是上一版拿余数当目标的原因。）
             let g = prof::on().then(|| prof::Guard::new(prof::MB_HDR));
-            let Some(increment) = decode_mb_increment(&mut r) else {
+            let Some(increment) = decode_mb_increment(&mut r, mb_addr) else {
                 break;
             };
             let previous = mb_index;
@@ -2959,7 +2964,7 @@ fn decode_b_frame_into(
             let column = mb_index as usize % mb_w;
             let mb_row = mb_index as usize / mb_w;
 
-            let Some(entry) = decode_b_mb_type(&mut r) else { break; };
+            let Some(entry) = decode_lut(&mut r, b_mb_lut) else { break; };
             let mb = B_MB_TYPE[entry];
 
             // MPEG-2 隔行：与 P 帧同样的 motion_type / interlaced_dct 位置。
@@ -3012,7 +3017,7 @@ fn decode_b_frame_into(
                 last_mv_f = [[0, 0], [0, 0]];
                 last_mv_b = [[0, 0], [0, 0]];
                 for block in 0..mb_blocks {
-                    let dc_lut = if block < 4 { dc_lum_lut() } else { dc_chroma_lut() };
+                    let dc_lut = if block < 4 { dc_lum } else { dc_chroma };
                     let component = if block < 4 { 0 } else { (block - 4) % 2 + 1 };
                     let coeffs = decode_intra_block(
                         &mut r,
@@ -3054,11 +3059,11 @@ fn decode_b_frame_into(
                             .map_err(|_| {
                                 DecodeError::new("field_select", r.bit_pos(), column as i64)
                             })? as u8;
-                        let x = decode_motion(&mut r, fcode_fh, last_mv_f[j][0]).ok_or_else(
+                        let x = decode_motion(&mut r, mv_lut, fcode_fh, last_mv_f[j][0]).ok_or_else(
                             || DecodeError::new("mv_fx", r.bit_pos(), column as i64),
                         )?;
                         last_mv_f[j][0] = x;
-                        let y = decode_motion(&mut r, fcode_fv, last_mv_f[j][1] >> 1)
+                        let y = decode_motion(&mut r, mv_lut, fcode_fv, last_mv_f[j][1] >> 1)
                             .ok_or_else(|| {
                                 DecodeError::new("mv_fy", r.bit_pos(), column as i64)
                             })?;
@@ -3066,9 +3071,9 @@ fn decode_b_frame_into(
                         mv_f[j] = [x, y];
                     }
                 } else {
-                    let x = decode_motion(&mut r, fcode_fh, last_mv_f[0][0])
+                    let x = decode_motion(&mut r, mv_lut, fcode_fh, last_mv_f[0][0])
                         .ok_or_else(|| DecodeError::new("mv_fx", r.bit_pos(), column as i64))?;
-                    let y = decode_motion(&mut r, fcode_fv, last_mv_f[0][1])
+                    let y = decode_motion(&mut r, mv_lut, fcode_fv, last_mv_f[0][1])
                         .ok_or_else(|| DecodeError::new("mv_fy", r.bit_pos(), column as i64))?;
                     last_mv_f[0] = [x, y];
                     last_mv_f[1] = [x, y];
@@ -3090,11 +3095,11 @@ fn decode_b_frame_into(
                             .map_err(|_| {
                                 DecodeError::new("field_select", r.bit_pos(), column as i64)
                             })? as u8;
-                        let x = decode_motion(&mut r, fcode_bh, last_mv_b[j][0]).ok_or_else(
+                        let x = decode_motion(&mut r, mv_lut, fcode_bh, last_mv_b[j][0]).ok_or_else(
                             || DecodeError::new("mv_bx", r.bit_pos(), column as i64),
                         )?;
                         last_mv_b[j][0] = x;
-                        let y = decode_motion(&mut r, fcode_bv, last_mv_b[j][1] >> 1)
+                        let y = decode_motion(&mut r, mv_lut, fcode_bv, last_mv_b[j][1] >> 1)
                             .ok_or_else(|| {
                                 DecodeError::new("mv_by", r.bit_pos(), column as i64)
                             })?;
@@ -3102,9 +3107,9 @@ fn decode_b_frame_into(
                         mv_b[j] = [x, y];
                     }
                 } else {
-                    let x = decode_motion(&mut r, fcode_bh, last_mv_b[0][0])
+                    let x = decode_motion(&mut r, mv_lut, fcode_bh, last_mv_b[0][0])
                         .ok_or_else(|| DecodeError::new("mv_bx", r.bit_pos(), column as i64))?;
-                    let y = decode_motion(&mut r, fcode_bv, last_mv_b[0][1])
+                    let y = decode_motion(&mut r, mv_lut, fcode_bv, last_mv_b[0][1])
                         .ok_or_else(|| DecodeError::new("mv_by", r.bit_pos(), column as i64))?;
                     last_mv_b[0] = [x, y];
                     last_mv_b[1] = [x, y];
@@ -3121,7 +3126,7 @@ fn decode_b_frame_into(
             dc_predictor = [0i32; 3];
 
             let cbp = if mb.coded {
-                let base = decode_lut(&mut r, mb_pattern_lut())
+                let base = decode_lut(&mut r, mb_pattern)
                     .ok_or_else(|| DecodeError::new("cbp", r.bit_pos(), column as i64))?
                     as u32;
                 if mb_blocks > 6 {
