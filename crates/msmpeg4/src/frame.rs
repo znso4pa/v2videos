@@ -39,7 +39,9 @@ use crate::header::{
     decode012 as v2v_msmpeg4_decode012, parse_frame_header, parse_wmv2_frame, HeaderState,
     PictureType, Wmv2Flags, Wmv2Frame,
 };
-use crate::idct_wmv2::{wmv2_idct_add, wmv2_idct_dc_only_put, wmv2_idct_put};
+use crate::idct_wmv2::{
+    wmv2_idct_add_sel, wmv2_idct_dc_only_put, wmv2_idct_put_full,
+};
 use crate::intrax8::IntraX8;
 use crate::predict::dc_predict;
 use v2v_kernel::predict::{ac_predict, coded_block_predict, dc_unscale, AcVal};
@@ -1106,7 +1108,7 @@ impl Decoder {
                                 }
                             } else {
                                 let scan: &[u8; 64] = &tables::SCAN[0];
-                                decode_ac(&rl_tables[rl_inter_i], 
+                                ac_mask = decode_ac_tracked(&rl_tables[rl_inter_i],
                                     &mut r,
                                     qmul,
                                     qadd,
@@ -1120,7 +1122,7 @@ impl Decoder {
                         } else {
                             let scan: &[u8; 64] =
                                 if is_wmv { &tables::SCAN[0] } else { &ZIGZAG };
-                            decode_ac(&rl_tables[rl_inter_i], 
+                            ac_mask = decode_ac_tracked(&rl_tables[rl_inter_i],
                                 &mut r,
                                 qmul,
                                 qadd,
@@ -1166,15 +1168,16 @@ impl Decoder {
                                     idct_dc_only_put(block[0], &mut plane[at..], stride);
                                 }
                             } else if is_wmv2_frame {
-                                wmv2_idct_put(&mut block, &mut plane[at..], stride);
+                                wmv2_idct_put_full(&mut block, &mut plane[at..], stride);
                             } else {
                                 idct_put(&mut block, &mut plane[at..], stride);
                             }
                         }
                         (false, 0) => {
+                            let dc_only = ac_mask & !1 == 0;
                             if is_wmv2_frame {
-                                wmv2_idct_add(&mut block, &mut plane[at..], stride);
-                            } else if block[1..].iter().all(|&x| x == 0) {
+                                wmv2_idct_add_sel(&mut block, &mut plane[at..], stride, dc_only);
+                            } else if dc_only {
                                 idct_dc_only_add(block[0], &mut plane[at..], stride);
                             } else {
                                 idct_add(&mut block, &mut plane[at..], stride);

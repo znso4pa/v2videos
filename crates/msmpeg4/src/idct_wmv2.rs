@@ -118,12 +118,8 @@ fn wmv2_idct(block: &mut [i16; 64]) {
     }
 }
 
-/// WMV2 的 IDCT + 落位（**覆盖**像素，帧内块用）。
-pub fn wmv2_idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
-    if block[1..].iter().all(|&x| x == 0) {
-        wmv2_idct_dc_only_put(block[0], dest, stride);
-        return;
-    }
+/// 不带 AC 探测的完整覆盖 IDCT —— 调用方已经知道 AC 不全为零（或接受直接走完整版）。
+pub(crate) fn wmv2_idct_put_full(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
     wmv2_idct(block);
     for y in 0..8 {
         let row = &block[y * 8..y * 8 + 8];
@@ -134,9 +130,10 @@ pub fn wmv2_idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
     }
 }
 
-/// WMV2 的 IDCT + 落位（**加到**已有像素上，帧间块用）。
-pub fn wmv2_idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
-    if block[1..].iter().all(|&x| x == 0) {
+/// 同上，但调用方已用 AC 掩码判断好是否只有 DC（`dc_only`）。完整路径与 DC 快路
+/// 在 AC 全零时输出逐位相同，所以 `dc_only` 只是选快路、不影响正确性。
+pub(crate) fn wmv2_idct_add_sel(block: &mut [i16; 64], dest: &mut [u8], stride: usize, dc_only: bool) {
+    if dc_only {
         let v = wmv2_dc_value(block[0]) as i32;
         for row in dest.chunks_mut(stride).take(8) {
             for px in &mut row[..8] {
@@ -153,6 +150,20 @@ pub fn wmv2_idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
             d[x] = (d[x] as i32 + row[x] as i32).clamp(0, 255) as u8;
         }
     }
+}
+
+/// WMV2 的 IDCT + 落位（**覆盖**像素，帧内块用）。
+pub fn wmv2_idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    if block[1..].iter().all(|&x| x == 0) {
+        wmv2_idct_dc_only_put(block[0], dest, stride);
+        return;
+    }
+    wmv2_idct_put_full(block, dest, stride);
+}
+
+/// WMV2 的 IDCT + 落位（**加到**已有像素上，帧间块用）。
+pub fn wmv2_idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    wmv2_idct_add_sel(block, dest, stride, block[1..].iter().all(|&x| x == 0));
 }
 
 // ---- 与上游 C 实现的**逐字节**对账（固定向量）----
