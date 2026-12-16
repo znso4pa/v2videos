@@ -96,6 +96,8 @@ pub struct AviDemuxer<R: Read + Seek> {
     movi_end: u64,
     /// 当前读到哪，以及嵌套 `LIST` 的边界栈。
     pos: u64,
+    /// 底层 reader 的当前位置（`u64::MAX` = 未知，下次读前必须 seek）。
+    cur: u64,
     limits: Vec<u64>,
     done: bool,
 }
@@ -202,6 +204,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
             header,
             movi_end,
             pos: movi_start,
+            cur: u64::MAX,
             limits: Vec::new(),
             done: false,
         })
@@ -209,6 +212,25 @@ impl<R: Read + Seek> AviDemuxer<R> {
 
     pub fn streams(&self) -> &[Stream] {
         &self.streams
+    }
+
+    /// 把 reader 挪到文件里的绝对位置 `pos`。
+    ///
+    /// 顺序读时 `cur == pos`，一个系统调用都不打；底层若是 `BufReader`，
+    /// `seek` 会把整个缓冲丢掉 —— 所以那些 1 字节的块对齐补齐**读掉**而不是 seek。
+    fn goto(&mut self, pos: u64) -> Result<()> {
+        if self.cur == pos {
+            return Ok(());
+        }
+        if self.cur != u64::MAX && pos > self.cur && pos - self.cur <= 8 {
+            let mut skip = [0u8; 8];
+            let n = (pos - self.cur) as usize;
+            self.reader.read_exact(&mut skip[..n])?;
+        } else {
+            self.reader.seek(SeekFrom::Start(pos))?;
+        }
+        self.cur = pos;
+        Ok(())
     }
 
     /// 容器时长（毫秒），来自 `avih` 的「帧数 × 帧时长」—— 与 `ffprobe` 同口径。
@@ -240,9 +262,10 @@ impl<R: Read + Seek> AviDemuxer<R> {
                 }
                 continue;
             }
-            self.reader.seek(SeekFrom::Start(self.pos))?;
+            self.goto(self.pos)?;
             let id = read_fourcc(&mut self.reader)?;
             let sz = read_u32(&mut self.reader)?;
+            self.cur += 8;
             let data = self.pos + 8;
             if sz > MAX_CHUNK {
                 return Err(Error::Bad("块长度离谱（可能不是 AVI）"));
@@ -255,8 +278,8 @@ impl<R: Read + Seek> AviDemuxer<R> {
 
             if &id == b"LIST" {
                 // 嵌套列表：跳过类型四字，把边界压栈，继续在里面走。
-                self.reader.seek(SeekFrom::Start(data))?;
                 let _kind = read_fourcc(&mut self.reader)?;
+                self.cur += 4;
                 self.limits.push(data + sz as u64);
                 self.pos = data + 4;
                 continue;
@@ -281,6 +304,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
             }
 
             let data = read_vec(&mut self.reader, sz as usize)?;
+            self.cur += sz as u64;
             // 帧号**每个槽都要走**（空块也占时间轴），所以先取号再决定要不要吐样本。
             //
             // 空块是真会遇到的：ffmpeg 的 AVI 封装器保留源的 1/1000 时基，
