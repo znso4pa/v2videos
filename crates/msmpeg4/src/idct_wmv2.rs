@@ -94,6 +94,12 @@ fn wmv2_idct_col(b: &mut [i16; 64], i: usize) {
 }
 
 fn wmv2_idct(block: &mut [i16; 64]) {
+    if block[1..].iter().all(|&x| x == 0) {
+        let t = ((K0 * block[0] as i32 + 128) >> 8) as i16;
+        let t = (((K0 * t as i32) >> 3) + (1 << 13)) >> 14;
+        *block = [t as i16; 64];
+        return;
+    }
     for y in 0..8 {
         let mut row: [i16; 8] = block[y * 8..y * 8 + 8].try_into().expect("8 个");
         wmv2_idct_row(&mut row);
