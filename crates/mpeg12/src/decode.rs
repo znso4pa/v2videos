@@ -773,7 +773,7 @@ fn finish_mismatch(mut coeffs: [i32; 64], mismatch: i32, quant: Quant) -> [i32; 
 /// 系数按 int16 截断（ffmpeg 的反量化就写进 int16 缓冲区）。
 /// 输出是**未裁剪**的残差 —— 裁剪由调用方在「预测 + 残差」之后做，
 /// 与 ffmpeg 的 `idct_add` 语义一致。
-fn idct_residual(block: &[i32; 64]) -> [i32; 64] {
+fn idct_residual_into(block: &[i32; 64], out: &mut [i32; 64]) {
     let _g = prof::on().then(|| prof::Guard::new(prof::IDCT));
     const W1: u32 = 22725;
     const W2: u32 = 21407;
@@ -843,12 +843,19 @@ fn idct_residual(block: &[i32; 64]) -> [i32; 64] {
     }
 
     // ---- 列通道（垂直频率 v）----
-    let mut out = [0i32; 64];
     // 列通道可以整个换掉（unsafe/FFI 加速）。默认标量；`v2v-mpeg12-simd`
     // 可以装一个 NEON/SSE2 版本进来 —— **约定：必须与标量版逐位相同**。
     // 每块一次原子读，相对 64 个系数的变换可以忽略。
     let cols = IDCT_COLS.get().copied().unwrap_or(idct_cols_scalar);
-    cols(&b, &mut out);
+    cols(&b, out);
+}
+
+/// 测试 / 小工具用的返回值包装；解码热路径走 `idct_residual_into`，直接写进
+/// 调用方复用的缓冲，省掉每块 256 字节的返回值拷贝与 `Option` 包装拷贝。
+#[cfg(test)]
+fn idct_residual(block: &[i32; 64]) -> [i32; 64] {
+    let mut out = [0i32; 64];
+    idct_residual_into(block, &mut out);
     out
 }
 
@@ -1831,6 +1838,7 @@ fn decode_i_frame_into(
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let mut decoded_slices = 0usize;
+    let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
         if !(0x01..=0xAF).contains(&code) {
@@ -1929,10 +1937,10 @@ fn decode_i_frame_into(
                     tables.scan,
                     tables.intra_eob,
                 )?;
-                let residual = idct_residual(&coeffs);
+                idct_residual_into(&coeffs, &mut residual_buf);
                 store_mb_block(
-                    &mut frame, block, column, mb_row, width, cw, interlaced_dct, &residual, 128,
-                    chroma_format,
+                    &mut frame, block, column, mb_row, width, cw, interlaced_dct, &residual_buf,
+                    128, chroma_format,
                 );
             }
         }
@@ -2207,6 +2215,7 @@ fn decode_p_frame_into(
         None => (picture.forward_f_code, picture.forward_f_code),
     };
     let mut decoded_slices = 0usize;
+    let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
         if !(0x01..=0xAF).contains(&code) {
@@ -2350,10 +2359,10 @@ fn decode_p_frame_into(
                         tables.scan,
                         tables.intra_eob,
                     )?;
-                    let residual = idct_residual(&coeffs);
+                    idct_residual_into(&coeffs, &mut residual_buf);
                     store_mb_block(
-                        &mut frame, block, column, mb_row, width, cw, interlaced_dct, &residual,
-                        128, chroma_format,
+                        &mut frame, block, column, mb_row, width, cw, interlaced_dct,
+                        &residual_buf, 128, chroma_format,
                     );
                 }
                 continue;
@@ -2492,10 +2501,10 @@ fn decode_p_frame_into(
                             &mut r, quant, &tables.inter_lut, tables.inter_rl, tables.scan,
                             tables.inter_eob, !frame_picture,
                         )?;
-                        let residual = idct_residual(&coeffs);
+                        idct_residual_into(&coeffs, &mut residual_buf);
                         add_mb_block(
                             &mut frame, block, column, mb_row, width, cw, interlaced_dct,
-                            &residual, chroma_format,
+                            &residual_buf, chroma_format,
                         );
                     }
                 }
@@ -2530,28 +2539,30 @@ fn decode_p_frame_into(
                             &mut r, quant, &tables.inter_lut, tables.inter_rl, tables.scan,
                             tables.inter_eob, !frame_picture,
                         )?;
-                        let residual = idct_residual(&coeffs);
+                        idct_residual_into(&coeffs, &mut residual_buf);
                         add_mb_block(
                             &mut frame, block, column, mb_row, width, cw, interlaced_dct,
-                            &residual, chroma_format,
+                            &residual_buf, chroma_format,
                         );
                     }
                 }
             } else {
                 for block in 0..mb_blocks {
                     let coded = mb.coded && (cbp & (1 << (mb_blocks - 1 - block))) != 0;
-                    let residual = if coded {
+                    let has_residual = if coded {
                         let coeffs = decode_inter_block(
                             &mut r, quant, &tables.inter_lut, tables.inter_rl, tables.scan,
                             tables.inter_eob, !frame_picture,
                         )?;
-                        Some(idct_residual(&coeffs))
+                        idct_residual_into(&coeffs, &mut residual_buf);
+                        true
                     } else {
-                        None
+                        false
                     };
                     store_pred_block(
                         &mut frame, reference, block, column, mb_row, width, ph, cw, ch,
-                        interlaced_dct, mv_f[0][0], mv_f[0][1], residual.as_ref(), chroma_format,
+                        interlaced_dct, mv_f[0][0], mv_f[0][1],
+                        if has_residual { Some(&residual_buf) } else { None }, chroma_format,
                     );
                 }
             }
@@ -2850,6 +2861,7 @@ fn decode_b_frame_into(
         None => (fcode_f, fcode_f, fcode_b, fcode_b),
     };
     let mut decoded_slices = 0usize;
+    let mut residual_buf = [0i32; 64];
 
     for (code, slice) in crate::split_units(data) {
         if !(0x01..=0xAF).contains(&code) {
@@ -3006,10 +3018,10 @@ fn decode_b_frame_into(
                         tables.scan,
                         tables.intra_eob,
                     )?;
-                    let residual = idct_residual(&coeffs);
+                    idct_residual_into(&coeffs, &mut residual_buf);
                     store_mb_block(
-                        &mut frame, block, column, mb_row, width, cw, interlaced_dct, &residual,
-                        128, chroma_format,
+                        &mut frame, block, column, mb_row, width, cw, interlaced_dct,
+                        &residual_buf, 128, chroma_format,
                     );
                 }
                 prev = Some(BPrev {
@@ -3131,29 +3143,31 @@ fn decode_b_frame_into(
                             &mut r, quant, &tables.inter_lut, tables.inter_rl, tables.scan,
                             tables.inter_eob, !frame_picture,
                         )?;
-                        let residual = idct_residual(&coeffs);
+                        idct_residual_into(&coeffs, &mut residual_buf);
                         add_mb_block(
                             &mut frame, block, column, mb_row, width, cw, interlaced_dct,
-                            &residual, chroma_format,
+                            &residual_buf, chroma_format,
                         );
                     }
                 }
             } else {
                 for block in 0..mb_blocks {
                     let coded = mb.coded && (cbp & (1 << (mb_blocks - 1 - block))) != 0;
-                    let residual = if coded {
+                    let has_residual = if coded {
                         let coeffs = decode_inter_block(
                             &mut r, quant, &tables.inter_lut, tables.inter_rl, tables.scan,
                             tables.inter_eob, !frame_picture,
                         )?;
-                        Some(idct_residual(&coeffs))
+                        idct_residual_into(&coeffs, &mut residual_buf);
+                        true
                     } else {
-                        None
+                        false
                     };
                     write_b_block(
                         &mut frame, forward, backward, block, column, mb_row, mb.forward,
                         mb.backward, (mv_f[0][0], mv_f[0][1]), (mv_b[0][0], mv_b[0][1]),
-                        residual.as_ref(), width, height, cw, ch, interlaced_dct, chroma_format,
+                        if has_residual { Some(&residual_buf) } else { None }, width, height, cw,
+                        ch, interlaced_dct, chroma_format,
                     );
                 }
             }
