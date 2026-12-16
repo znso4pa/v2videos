@@ -101,6 +101,7 @@ pub(crate) fn ac_table(cs: usize) -> &'static AcTable {
 pub(crate) struct BitCache<'a> {
     data: &'a [u8],
     pos: usize,
+    end_bits: usize,
     cache: u64,
     valid: u32,
 }
@@ -111,6 +112,7 @@ impl<'a> BitCache<'a> {
         let mut c = Self {
             data,
             pos,
+            end_bits: data.len() * 8,
             cache: 0,
             valid: 0,
         };
@@ -165,7 +167,7 @@ impl<'a> BitCache<'a> {
 
     #[inline]
     pub(crate) fn bits_left(&self) -> usize {
-        (self.data.len() * 8).saturating_sub(self.pos)
+        self.end_bits.saturating_sub(self.pos)
     }
 
     #[inline]

@@ -1438,6 +1438,7 @@ impl Ctx<'_, '_> {
         }
         let quant = mquant.abs();
         let scale = quant * 2 + if mquant < 0 { 0 } else { halfpq };
+        let q = if pquantizer { 0 } else { quant };
 
         // 8×4 / 4×8 的「上下 / 左右」要先化成通用的「两半」。
         if ttblk == tables::TT_8X4_TOP as u32 || ttblk == tables::TT_8X4_BOTTOM as u32 {
@@ -1479,12 +1480,9 @@ impl Ctx<'_, '_> {
                     }
                     let idx = (zz[i] as usize) & 63;
                     i += 1;
-                    let mut v = (value * scale) as i16;
-                    if !pquantizer {
-                        let add = if v < 0 { -quant } else { quant };
-                        v = (v as i32 + add) as i16;
-                    }
-                    block[idx] = v;
+                    let v = (value * scale) as i16;
+                    let add = if v < 0 { -q } else { q };
+                    block[idx] = (v as i32 + add) as i16;
                 }
                 self.r.set_pos(c.pos());
                 let dst = self.plane_mut(plane);
@@ -1515,12 +1513,9 @@ impl Ctx<'_, '_> {
                         }
                         let idx = (zz[i] as usize + off) & 63;
                         i += 1;
-                        let mut v = (value * scale) as i16;
-                        if !pquantizer {
-                            let add = if v < 0 { -quant } else { quant };
-                            v = (v as i32 + add) as i16;
-                        }
-                        block[idx] = v;
+                        let v = (value * scale) as i16;
+                        let add = if v < 0 { -q } else { q };
+                        block[idx] = (v as i32 + add) as i16;
                     }
                     self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (3 - j)) != 0) {
@@ -1554,12 +1549,9 @@ impl Ctx<'_, '_> {
                         }
                         let idx = (zz[i] as usize + off) & 63;
                         i += 1;
-                        let mut v = (value * scale) as i16;
-                        if !pquantizer {
-                            let add = if v < 0 { -quant } else { quant };
-                            v = (v as i32 + add) as i16;
-                        }
-                        block[idx] = v;
+                        let v = (value * scale) as i16;
+                        let add = if v < 0 { -q } else { q };
+                        block[idx] = (v as i32 + add) as i16;
                     }
                     self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (1 - j)) != 0) {
@@ -1594,12 +1586,9 @@ impl Ctx<'_, '_> {
                         }
                         let idx = (zz[i] as usize + off) & 63;
                         i += 1;
-                        let mut v = (value * scale) as i16;
-                        if !pquantizer {
-                            let add = if v < 0 { -quant } else { quant };
-                            v = (v as i32 + add) as i16;
-                        }
-                        block[idx] = v;
+                        let v = (value * scale) as i16;
+                        let add = if v < 0 { -q } else { q };
+                        block[idx] = (v as i32 + add) as i16;
                     }
                     self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (1 - j)) != 0) {
