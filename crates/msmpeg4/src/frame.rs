@@ -50,7 +50,9 @@ use crate::version::Version;
 use v2v_kernel::bitreader::BitReader;
 use v2v_kernel::error::{Error, Result};
 use v2v_kernel::idct::{idct48_add, idct84_add, idct_add, idct_put};
-use v2v_kernel::mc::{edge_emu_into, mc_mb, mid_pred, put_pixels, Frame, Planes, ZIGZAG};
+use v2v_kernel::mc::{
+    edge_emu_into, mc_chroma8, mc_mb, mc_params, mid_pred, put_pixels, Frame, Planes, ZIGZAG,
+};
 use v2v_kernel::vlc::Vlc;
 
 
@@ -837,8 +839,65 @@ impl Decoder {
                     mv_grid.data[g] = mv;
                     // MV = (0,0) 且是整像素、宏块坐标恒在参考帧内（不需要边缘复制）：
                     // 直接把参考块拷过来，省掉 MC 参数计算与逐行 `put_pixels` 的分派。
-                    if mv == (0, 0) {
-                        mc_copy_zero(&mut out, self.prev.as_ref().unwrap(), mbx, mby);
+                    let prev = self.prev.as_ref().unwrap();
+                    let mut copied_even = mv == (0, 0);
+                    if copied_even {
+                        mc_copy_zero(&mut out, prev, mbx, mby);
+                    } else if !wmv2_mspel && (mv.0 & 1) == 0 && (mv.1 & 1) == 0 {
+                        // 非 mspel 的整像素 MV：只要参考块完全在帧内（不触发边缘复制），
+                        // 亮度直接按行拷参考块（与 mc_mb 的 dxy=0 路径逐字节相同）。
+                        let sx_i = mbx as i32 * 16 + (mv.0 >> 1);
+                        let sy_i = mby as i32 * 16 + (mv.1 >> 1);
+                        let lim_x = (pw as i32 - 15).max(0) as u32;
+                        let lim_y = (ph as i32 - 15).max(0) as u32;
+                        if (sx_i as u32) < lim_x && (sy_i as u32) < lim_y {
+                            if (mv.0 & 3) == 0 && (mv.1 & 3) == 0 {
+                                mc_copy_block(
+                                    &mut out,
+                                    prev,
+                                    sx_i as usize,
+                                    sy_i as usize,
+                                    mbx * 16,
+                                    mby * 16,
+                                );
+                            } else {
+                                // MV 不是 4 的倍数时色度有半像素相位（uvdxy），
+                                // 亮度整像素拷贝，色度仍交回共享内核。
+                                mc_copy_luma(
+                                    &mut out,
+                                    prev,
+                                    sx_i as usize,
+                                    sy_i as usize,
+                                    mbx * 16,
+                                    mby * 16,
+                                );
+                                let p = mc_params(mbx, mby, mv, pw, ph);
+                                let cw = out.pw / 2;
+                                mc_chroma8(
+                                    &mut out.u,
+                                    cw,
+                                    mbx * 8,
+                                    mby * 8,
+                                    prev,
+                                    0,
+                                    &p,
+                                    no_rounding,
+                                );
+                                mc_chroma8(
+                                    &mut out.v,
+                                    cw,
+                                    mbx * 8,
+                                    mby * 8,
+                                    prev,
+                                    1,
+                                    &p,
+                                    no_rounding,
+                                );
+                            }
+                            copied_even = true;
+                        }
+                    }
+                    if copied_even {
                         self.stats.mv_zero += 1;
                     } else {
                     // ⚠️ mspel 一开，**整套**半像素换掉（四抽头 + 逐宏块 `hshift`），
@@ -1327,36 +1386,54 @@ pub fn decode_i_frame(data: &[u8], width: u32, height: u32) -> Result<Frame> {
 /// 所以不触发边缘复制，半像素相位恒 0 —— 与 `mc_mb` 的输出逐字节相同。
 #[inline]
 fn mc_copy_zero(dest: &mut Planes, refp: &Planes, mbx: usize, mby: usize) {
-    let pw = dest.pw;
     let x0 = mbx * 16;
-    let yoff = mby * 16 * pw;
+    let y0 = mby * 16;
+    mc_copy_block(dest, refp, x0, y0, x0, y0);
+}
+
+/// 把参考帧 `(sx, sy)` 处的 16×16 亮度块整像素拷到目标 `(dx, dy)`（都在帧内）。
+fn mc_copy_luma(dest: &mut Planes, refp: &Planes, sx: usize, sy: usize, dx: usize, dy: usize) {
+    let pw = dest.pw;
+    let yoff = sy * pw;
+    let drow = dy * pw;
     for (s, d) in refp.y[yoff..]
         .chunks_exact(pw)
-        .zip(dest.y[yoff..].chunks_exact_mut(pw))
+        .zip(dest.y[drow..].chunks_exact_mut(pw))
         .take(16)
     {
-        let v: [u8; 16] = s[x0..x0 + 16].try_into().unwrap();
-        d[x0..x0 + 16].copy_from_slice(&v);
+        let v: [u8; 16] = s[sx..sx + 16].try_into().unwrap();
+        d[dx..dx + 16].copy_from_slice(&v);
     }
-    let cw = pw / 2;
-    let x0 = mbx * 8;
-    let off = mby * 8 * cw;
-    for (s, d) in refp.u[off..]
+}
+
+/// 把参考帧 `(sx, sy)` 处的 8×8×2 色度块整像素拷到目标 `(dx, dy)`（亮度坐标）。
+fn mc_copy_chroma(dest: &mut Planes, refp: &Planes, sx: usize, sy: usize, dx: usize, dy: usize) {
+    let cw = dest.pw / 2;
+    let (usx, usy, udx, udy) = (sx / 2, sy / 2, dx / 2, dy / 2);
+    let soff = usy * cw;
+    let drow = udy * cw;
+    for (s, d) in refp.u[soff..]
         .chunks_exact(cw)
-        .zip(dest.u[off..].chunks_exact_mut(cw))
+        .zip(dest.u[drow..].chunks_exact_mut(cw))
         .take(8)
     {
-        let v: [u8; 8] = s[x0..x0 + 8].try_into().unwrap();
-        d[x0..x0 + 8].copy_from_slice(&v);
+        let v: [u8; 8] = s[usx..usx + 8].try_into().unwrap();
+        d[udx..udx + 8].copy_from_slice(&v);
     }
-    for (s, d) in refp.v[off..]
+    for (s, d) in refp.v[soff..]
         .chunks_exact(cw)
-        .zip(dest.v[off..].chunks_exact_mut(cw))
+        .zip(dest.v[drow..].chunks_exact_mut(cw))
         .take(8)
     {
-        let v: [u8; 8] = s[x0..x0 + 8].try_into().unwrap();
-        d[x0..x0 + 8].copy_from_slice(&v);
+        let v: [u8; 8] = s[usx..usx + 8].try_into().unwrap();
+        d[udx..udx + 8].copy_from_slice(&v);
     }
+}
+
+/// 整块（亮度 + 色度）整像素拷贝，要求 MV 是 4 的倍数（色度相位为 0）。
+fn mc_copy_block(dest: &mut Planes, refp: &Planes, sx: usize, sy: usize, dx: usize, dy: usize) {
+    mc_copy_luma(dest, refp, sx, sy, dx, dy);
+    mc_copy_chroma(dest, refp, sx, sy, dx, dy);
 }
 
 /// 运动矢量预测（`ff_h263_pred_motion(s, 0, 0, ...)`，`block = 0`）。
@@ -2173,6 +2250,51 @@ mod tests {
                 assert_eq!(got.u, want.u, "mb({mbx},{mby}) U");
                 assert_eq!(got.v, want.v, "mb({mbx},{mby}) V");
             }
+        }
+    }
+
+    #[test]
+    fn copy_even_mv_matches_mc_mb() {
+        let (pw, ph) = (64usize, 64usize);
+        let mut refp = Planes::new(pw, ph);
+        let mut state = 0x9e37_79b9u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as u8
+        };
+        for plane in [&mut refp.y, &mut refp.u, &mut refp.v] {
+            for v in plane.iter_mut() {
+                *v = next();
+            }
+        }
+        let (mbx, mby) = (2usize, 2usize);
+        for &mv in &[
+            (0i32, 0i32),
+            (2, 0),
+            (0, 2),
+            (2, 2),
+            (-2, 0),
+            (0, -4),
+            (4, -2),
+            (-4, 4),
+        ] {
+            let mut want = Planes::new(pw, ph);
+            let mut got = Planes::new(pw, ph);
+            mc_mb(&mut want, &refp, mbx, mby, mv, false);
+            let sx = (mbx * 16) as i32 + (mv.0 >> 1);
+            let sy = (mby * 16) as i32 + (mv.1 >> 1);
+            let (sx, sy) = (sx as usize, sy as usize);
+            if (mv.0 & 3) == 0 && (mv.1 & 3) == 0 {
+                mc_copy_block(&mut got, &refp, sx, sy, mbx * 16, mby * 16);
+            } else {
+                mc_copy_luma(&mut got, &refp, sx, sy, mbx * 16, mby * 16);
+                let p = mc_params(mbx, mby, mv, pw, ph);
+                mc_chroma8(&mut got.u, pw / 2, mbx * 8, mby * 8, &refp, 0, &p, false);
+                mc_chroma8(&mut got.v, pw / 2, mbx * 8, mby * 8, &refp, 1, &p, false);
+            }
+            assert_eq!(got.y, want.y, "mv={mv:?} Y");
+            assert_eq!(got.u, want.u, "mv={mv:?} U");
+            assert_eq!(got.v, want.v, "mv={mv:?} V");
         }
     }
 
