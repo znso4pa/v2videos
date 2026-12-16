@@ -64,8 +64,13 @@ pub fn is_asf(head: &[u8]) -> bool {
 
 /// 每条流的重组状态。
 struct StreamState {
-    /// 正在拼装的样本缓冲（长度 = `packet_obj_size`）。
+    /// 正在拼装的样本缓冲（按需增长，写完的字节数 = `buf.len()`）。
     buf: Vec<u8>,
+    /// 当前对象的声明长度（`packet_obj_size`；0 = 还没开始 / 刚交出样本）。
+    ///
+    /// 等价于原来固定长度 `buf.len()` 的角色，但缓冲不用先清零整块再覆盖 ——
+    /// 典型的连续分片直接 `extend_from_slice` 写进去。
+    alloc_len: usize,
     frag_offset: usize,
     timestamp_ms: i64,
     key_frame: bool,
@@ -120,6 +125,7 @@ impl<R: Read> AsfDemuxer<R> {
             .iter()
             .map(|e| StreamState {
                 buf: Vec::new(),
+                alloc_len: 0,
                 frag_offset: 0,
                 timestamp_ms: 0,
                 key_frame: false,
@@ -457,13 +463,15 @@ impl<R: Read> AsfDemuxer<R> {
             let is_audio = self.is_audio(cur_stream);
             let complete = {
                 let st = &mut self.states[cur_stream];
-                if st.buf.len() != obj_size || st.frag_offset + frag_size > st.buf.len() {
-                    st.buf = vec![0u8; obj_size];
+                if st.alloc_len != obj_size || st.frag_offset + frag_size > st.alloc_len {
+                    st.buf.clear();
+                    st.buf.reserve(obj_size);
+                    st.alloc_len = obj_size;
                     st.frag_offset = 0;
                     st.timestamp_ms = cur_ts - preroll;
                     st.key_frame = cur_key;
                 }
-                if frag_offset >= st.buf.len() || frag_size > st.buf.len() - frag_offset {
+                if frag_offset >= st.alloc_len || frag_size > st.alloc_len - frag_offset {
                     // 片段位置非法（真样本里会遇到：载荷声明的对象长为 0，ffmpeg 也为此
                     // 打 `packet fragment position invalid` 的日志）。
                     //
@@ -478,10 +486,21 @@ impl<R: Read> AsfDemuxer<R> {
                     None
                 } else {
                     let data = c.take(frag_size)?;
-                    st.buf[frag_offset..frag_offset + frag_size].copy_from_slice(data);
+                    let end = frag_offset + frag_size;
+                    if frag_offset >= st.buf.len() {
+                        if frag_offset > st.buf.len() {
+                            st.buf.resize(frag_offset, 0);
+                        }
+                        st.buf.extend_from_slice(data);
+                    } else {
+                        if end > st.buf.len() {
+                            st.buf.resize(end, 0);
+                        }
+                        st.buf[frag_offset..end].copy_from_slice(data);
+                    }
                     size_left -= frag_size as i64;
-                    st.frag_offset = frag_offset + frag_size;
-                    if st.frag_offset == st.buf.len() {
+                    st.frag_offset = end;
+                    if st.frag_offset == st.alloc_len {
                         let sample = Sample {
                             stream: cur_stream as u8,
                             key_frame: st.key_frame || is_audio,
@@ -489,6 +508,7 @@ impl<R: Read> AsfDemuxer<R> {
                             data: std::mem::take(&mut st.buf),
                         };
                         st.frag_offset = 0;
+                        st.alloc_len = 0;
                         Some(sample)
                     } else {
                         None
@@ -566,6 +586,7 @@ impl<R: Read + Seek> AsfDemuxer<R> {
         self.queue.clear();
         for st in &mut self.states {
             st.buf.clear();
+            st.alloc_len = 0;
             st.frag_offset = 0;
             st.timestamp_ms = 0;
             st.key_frame = false;
