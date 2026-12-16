@@ -845,34 +845,38 @@ impl Decoder {
                 // 效果一样：没解到的那半恒为 0）。
                 for n in 0..6usize {
                     let coded_flag = (cbp >> (5 - n)) & 1 != 0;
+                    // 帧间又没编码的块根本不进 IDCT：在清零 `block`/`abt_block2`
+                    // 与算网格下标之前就跳过，省掉大块的无用写。
+                    if !mb_intra && !coded_flag {
+                        continue;
+                    }
                     let luma = n < 4;
-                    let scale = if luma { y_dc_scale } else { c_dc_scale };
                     // 本块走哪种变换：0 = 普通 8×8，1 = 4×8（上 4 行 + 下 4 行），2 = 8×4。
                     let mut block_abt = 0u8;
-
-                    // 邻块坐标
-                    let (dc_grid, ac_grid) = if luma {
-                        (&mut dc_luma, &mut ac_luma)
-                    } else if n == 4 {
-                        (&mut dc_cb, &mut ac_cb)
-                    } else {
-                        (&mut dc_cr, &mut ac_cr)
-                    };
-                    let (gx, gy) = if luma {
-                        (2 * mbx + (n & 1), 2 * mby + (n >> 1))
-                    } else {
-                        (mbx, mby)
-                    };
-                    let xy = dc_grid.idx(gx, gy);
 
                     let mut block = [0i16; 64];
                     // ⚠️ ABT 的第二个半块**每个块各有一份**（ffmpeg 是 `abt_block2[6][64]`，
                     // 而且**用完就 clear**）。共用一个缓冲会让「只解了第一个半块」的那些块
                     // （`sub_cbp == 1`）把**上一个块的**残差当自己的用 —— 输出会莫名其妙地
-                    // 「多出一份上块的图案」。
-                    let mut abt_block2 = [0i16; 64];
+                    // 「多出一份上块的图案」。只在真走 ABT 时才分配/清零。
+                    let mut abt_block2: Option<[i16; 64]> = None;
 
                     if mb_intra {
+                        let scale = if luma { y_dc_scale } else { c_dc_scale };
+                        // 邻块坐标
+                        let (dc_grid, ac_grid) = if luma {
+                            (&mut dc_luma, &mut ac_luma)
+                        } else if n == 4 {
+                            (&mut dc_cb, &mut ac_cb)
+                        } else {
+                            (&mut dc_cr, &mut ac_cr)
+                        };
+                        let (gx, gy) = if luma {
+                            (2 * mbx + (n & 1), 2 * mby + (n >> 1))
+                        } else {
+                            (mbx, mby)
+                        };
+                        let xy = dc_grid.idx(gx, gy);
                         // ---- DC ----
                         // ⚠️ **V1/V2 是另一套 DC 语法**：H.263 那张 512 项的表、
                         // **符号值以 256 为中心**，没有 `DC_MAX` 转义、也没有额外的符号位
@@ -990,9 +994,6 @@ impl Decoder {
                         }
                     } else {
                         // ---- 帧间块：DC 只是普通系数，没有预测、没有 ac_pred ----
-                        if !coded_flag {
-                            continue; // `block_last_index[n] = -1`：不加残差
-                        }
                         if wmv2.is_some() {
                             // ABT：先定本块的变换类型（`per_block_abt` 时逐块读），
                             // 再按 `sub_cbp` 决定两个半块各解不解。
@@ -1002,6 +1003,7 @@ impl Decoder {
                             block_abt = wmv2_abt_type;
                             self.stats.blocks_abt[block_abt as usize] += 1;
                             if block_abt != 0 {
+                                let abt2 = abt_block2.insert([0i16; 64]);
                                 let scan: &[u8; 64] = if block_abt == 1 {
                                     &tables::ABT_SCAN_A
                                 } else {
@@ -1029,7 +1031,7 @@ impl Decoder {
                                         qadd,
                                         self.version.inter_run_diff(),
                                         -1,
-                                        &mut abt_block2,
+                                        abt2,
                                         scan,
                                         &mut ac_ctx,
                                     )?;
@@ -1104,13 +1106,15 @@ impl Decoder {
                         }
                         // 4×8：上半块占 4 行，下半块从 `+4*stride` 起。
                         (false, 1) => {
+                            let abt2 = abt_block2.as_mut().expect("ABT 第二半块已在解码时分配");
                             idct84_add(&mut block, &mut plane[at..], stride);
-                            idct84_add(&mut abt_block2, &mut plane[at + 4 * stride..], stride);
+                            idct84_add(abt2, &mut plane[at + 4 * stride..], stride);
                         }
                         // 8×4：左半块占 4 列，右半块从 `+4` 起。
                         _ => {
+                            let abt2 = abt_block2.as_mut().expect("ABT 第二半块已在解码时分配");
                             idct48_add(&mut block, &mut plane[at..], stride);
-                            idct48_add(&mut abt_block2, &mut plane[at + 4..], stride);
+                            idct48_add(abt2, &mut plane[at + 4..], stride);
                         }
                     }
                 }
