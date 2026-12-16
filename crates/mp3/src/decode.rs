@@ -493,9 +493,11 @@ impl Granule {
             let l = &mut left[start..end];
             let r = &mut right[start..end];
             let lane = band.window.unwrap_or(3);
-            nonzero[lane] |= r.iter().any(|&x| x != 0.0);
-            if lane == 3 {
-                nonzero[3] |= nonzero[..3].iter().any(|&x| x);
+            if intensity {
+                nonzero[lane] |= r.iter().any(|&x| x != 0.0);
+                if lane == 3 {
+                    nonzero[3] |= nonzero[..3].iter().any(|&x| x);
+                }
             }
             let sf_index = match (band.window, band.index) {
                 (None, 21) => i - 1,
