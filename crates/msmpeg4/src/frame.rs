@@ -1176,6 +1176,8 @@ impl Decoder {
                         (false, 0) => {
                             if is_wmv2_frame {
                                 wmv2_idct_add(&mut block, &mut plane[at..], stride);
+                            } else if block[1..].iter().all(|&x| x == 0) {
+                                idct_dc_only_add(block[0], &mut plane[at..], stride);
                             } else {
                                 idct_add(&mut block, &mut plane[at..], stride);
                             }
@@ -1279,6 +1281,16 @@ fn idct_dc_only_put(dc: i16, dest: &mut [u8], stride: usize) {
     let px = idct_dc_only_value(dc).clamp(0, 255) as u8;
     for row in dest.chunks_mut(stride).take(8) {
         row[..8].fill(px);
+    }
+}
+
+#[inline]
+fn idct_dc_only_add(dc: i16, dest: &mut [u8], stride: usize) {
+    let v = idct_dc_only_value(dc);
+    for row in dest.chunks_mut(stride).take(8) {
+        for px in &mut row[..8] {
+            *px = (*px as i32 + v).clamp(0, 255) as u8;
+        }
     }
 }
 
@@ -2080,6 +2092,20 @@ mod tests {
             idct_put(&mut block, &mut want, 8);
             let mut got = [0u8; 64];
             idct_dc_only_put(dc, &mut got, 8);
+            assert_eq!(got, want, "dc={dc}");
+        }
+    }
+
+    #[test]
+    fn dc_only_add_matches_kernel() {
+        for dc in i16::MIN..=i16::MAX {
+            let mut block = [0i16; 64];
+            block[0] = dc;
+            let mut want: [u8; 64] =
+                std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+            let mut got = want;
+            idct_add(&mut block, &mut want, 8);
+            idct_dc_only_add(dc, &mut got, 8);
             assert_eq!(got, want, "dc={dc}");
         }
     }
