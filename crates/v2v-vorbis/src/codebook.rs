@@ -125,9 +125,25 @@ impl Codebook {
             }
         }
         // 慢路径：码字比 `FAST_BITS` 长（或已到包尾），逐位走树。
-        //
-        // 试过「一次 `peek(16)` 在本地走树」：逐位读的代价没有想象中大
-        // （`read(1)` 已经是窗口 + 移位），实测持平，不值得多那 30 行。
+        // 包内还够 32 位时一次看 32 位在本地走树，最后一次性 `consume`：
+        // 省掉每个树节点上一次 `read(1)` 的窗口移位与边界检查。
+        if let Some(w) = bit.peek(32) {
+            let mut node = 0usize;
+            for depth in 0..32u32 {
+                let b = ((w >> depth) & 1) as usize;
+                let next = self.nodes[node][b];
+                if next < 0 {
+                    bit.consume(depth + 1);
+                    return Ok((-next - 1) as usize);
+                }
+                if next == 0 {
+                    return Err(Error::Bad("码本里没有这个码字".into()));
+                }
+                node = next as usize;
+            }
+            return Err(Error::Bad("码字长度超过 32 位".into()));
+        }
+        // 包尾最后不足 32 位：退回逐位读，EOP 语义交给 `read`。
         let mut node = 0usize;
         for _ in 0..32 {
             let b = bit.read(1)? as usize;
