@@ -972,13 +972,14 @@ fn store_block(residual: &[i32; 64], offset: i32, out: &mut [u8], stride: usize,
     let _g = prof::on().then(|| prof::Guard::new(prof::STORE));
     // 整块 8×8 都在平面内时把边界检查提到循环外（避免每行一次比较）。
     if at + 7 * stride + 8 <= out.len() {
-        for y in 0..8 {
-            let mut row = [0u8; 8];
-            for x in 0..8 {
-                row[x] = (residual[y * 8 + x] + offset).clamp(0, 255) as u8;
-            }
+        // 先在连续 64 字节里算完（LLVM 能把 clamp 向量化），再逐行落盘。
+        let mut block = [0u8; 64];
+        for i in 0..64 {
+            block[i] = (residual[i] + offset).clamp(0, 255) as u8;
+        }
+        for (y, row) in block.chunks_exact(8).enumerate() {
             let d = at + y * stride;
-            out[d..d + 8].copy_from_slice(&row);
+            out[d..d + 8].copy_from_slice(row);
         }
         return;
     }
@@ -999,13 +1000,13 @@ fn store_block(residual: &[i32; 64], offset: i32, out: &mut [u8], stride: usize,
 fn store_pred(pred: &[u8; 64], residual: &[i32; 64], out: &mut [u8], stride: usize, at: usize) {
     let _g = prof::on().then(|| prof::Guard::new(prof::STORE));
     if at + 7 * stride + 8 <= out.len() {
-        for y in 0..8 {
-            let mut row = [0u8; 8];
-            for x in 0..8 {
-                row[x] = (pred[y * 8 + x] as i32 + residual[y * 8 + x]).clamp(0, 255) as u8;
-            }
+        let mut block = [0u8; 64];
+        for i in 0..64 {
+            block[i] = (pred[i] as i32 + residual[i]).clamp(0, 255) as u8;
+        }
+        for (y, row) in block.chunks_exact(8).enumerate() {
             let d = at + y * stride;
-            out[d..d + 8].copy_from_slice(&row);
+            out[d..d + 8].copy_from_slice(row);
         }
         return;
     }
