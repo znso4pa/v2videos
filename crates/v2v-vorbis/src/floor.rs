@@ -428,7 +428,22 @@ fn render_line<const SCALED: bool>(
 
     let mut y = y0;
     let mut err = 0i32;
-    // `SCALED` 是编译期常量，`if SCALED` 在单态化后会被消掉，内层不留分支。
+    // 两个端点的 y 都在表范围内时，整条线单调夹在两端之间，不必逐样本钳位；
+    // `& 255` 让编译器知道下标合法，省掉查表的边界检查。
+    if (y0 as u32) < 256 && (y1 as u32) < 256 {
+        let v0 = table[(y0 as usize) & 255];
+        // `SCALED` 是编译期常量，`if SCALED` 在单态化后会被消掉，内层不留分支。
+        out[x0] = if SCALED { v0 * spec[x0] } else { v0 };
+        for x in (x0 + 1)..x1 {
+            err += ady;
+            let bump = (err >= adx) as i32;
+            err -= adx * bump;
+            y += base + sign * bump;
+            let v = table[(y as usize) & 255];
+            out[x] = if SCALED { v * spec[x] } else { v };
+        }
+        return;
+    }
     out[x0] = if SCALED {
         table[db_index(y)] * spec[x0]
     } else {
