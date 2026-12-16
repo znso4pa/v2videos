@@ -89,12 +89,13 @@ pub fn resize(src: &Frame, dw: u32, dh: u32, algo: Algo) -> Result<Frame> {
 
     let (dw, dh) = (dw as usize, dh as usize);
     let (cdw, cdh) = (chroma_len(dw), chroma_len(dh));
+    let (u, v) = scale_plane_pair(&src.u, &src.v, cw, ch, cdw, cdh, algo);
     Ok(Frame {
         width: dw as u32,
         height: dh as u32,
         y: scale_plane(&src.y, sw, sh, dw, dh, algo),
-        u: scale_plane(&src.u, cw, ch, cdw, cdh, algo),
-        v: scale_plane(&src.v, cw, ch, cdw, cdh, algo),
+        u,
+        v,
     })
 }
 
@@ -106,7 +107,9 @@ fn chroma_len(n: usize) -> usize {
 /// 一条轴上的抽头：每个目标位置的**起始索引**与**16 位定点权重**（每行和为 65536）。
 struct Taps {
     first: Vec<isize>,
-    w: Vec<Vec<i32>>,
+    /// 所有目标位置权重串成一条，`offsets[d]..offsets[d + 1]` 是第 d 个位置的抽头。
+    weights: Vec<i32>,
+    offsets: Vec<u32>,
     nonneg: bool,
 }
 
@@ -118,24 +121,32 @@ impl Taps {
         let sup = algo.base_support().max(scale);
 
         let mut first = Vec::with_capacity(dst);
-        let mut w = Vec::with_capacity(dst);
+        let mut weights = Vec::new();
+        let mut offsets = Vec::with_capacity(dst + 1);
+        let mut row: Vec<i64> = Vec::new();
         let mut nonneg = algo == Algo::Bilinear;
         for d in 0..dst {
             let c = ((2 * d as i64 + 1) * src as i64) * 128 / dst as i64 - 128;
             // 抽头覆盖 [c − sup, c + sup]，两端都按 floor 取整（负数要向下）。
             let lo = (c - sup + 256).div_euclid(256);
             let hi = (c + sup).div_euclid(256);
-            let mut row: Vec<i64> = (lo..=hi)
-                .map(|i| kernel(algo, (c - i * 256).abs(), sup))
-                .collect();
+            row.clear();
+            row.extend((lo..=hi).map(|i| kernel(algo, (c - i * 256).abs(), sup)));
             normalize(&mut row);
             if nonneg && row.iter().any(|&x| x < 0) {
                 nonneg = false;
             }
             first.push(lo as isize);
-            w.push(row.into_iter().map(|x| x as i32).collect());
+            offsets.push(weights.len() as u32);
+            weights.extend(row.iter().map(|&x| x as i32));
         }
-        Self { first, w, nonneg }
+        offsets.push(weights.len() as u32);
+        Self {
+            first,
+            weights,
+            offsets,
+            nonneg,
+        }
     }
 }
 
@@ -217,8 +228,46 @@ pub(crate) fn scale_plane(
     }
     let tx = Taps::new(dw, sw, algo);
     let ty = Taps::new(dh, sh, algo);
-    let mid = h_conv(src, sw, sh, &tx);
-    v_conv(&mid, dw, sh, &ty)
+    scale_plane_tapped(src, sw, sh, dw, &tx, &ty)
+}
+
+/// 两个平面用**同一组**抽头各缩一遍：色度 U/V 尺寸相同，抽头表只算一次。
+pub(crate) fn scale_plane_pair(
+    a: &[u8],
+    b: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    algo: Algo,
+) -> (Vec<u8>, Vec<u8>) {
+    if sw == dw && sh == dh {
+        return (a.to_vec(), b.to_vec());
+    }
+    if algo == Algo::Bilinear && dw == sw * 2 && dh == sh * 2 {
+        return (
+            scale_plane_bilinear_2x(a, sw, sh),
+            scale_plane_bilinear_2x(b, sw, sh),
+        );
+    }
+    let tx = Taps::new(dw, sw, algo);
+    let ty = Taps::new(dh, sh, algo);
+    (
+        scale_plane_tapped(a, sw, sh, dw, &tx, &ty),
+        scale_plane_tapped(b, sw, sh, dw, &tx, &ty),
+    )
+}
+
+fn scale_plane_tapped(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    tx: &Taps,
+    ty: &Taps,
+) -> Vec<u8> {
+    let mid = h_conv(src, sw, sh, tx);
+    v_conv(&mid, dw, sh, ty)
 }
 
 /// 恰好 2× 放大的双线性（两个方向都是）。与通用路径逐位等价：
@@ -270,6 +319,7 @@ fn scale_plane_bilinear_2x(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
 fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
     let dw = t.first.len();
     let mut out = vec![0u16; dw * sh];
+    let len_at = |d: usize| (t.offsets[d + 1] - t.offsets[d]) as isize;
     // 把每行左右按边缘复制多垫几列：抽头索引就不用逐次 clamp，且每列的权重与
     // 像素都能按连续切片 zip（让内层点积可向量化）。
     let pad_l = t
@@ -278,13 +328,18 @@ fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
         .map(|&f| (-f).max(0) as usize)
         .max()
         .unwrap_or(0);
-    let pad_r = t
-        .first
-        .iter()
-        .enumerate()
-        .map(|(d, &f)| (f + t.w[d].len() as isize - sw as isize).max(0) as usize)
+    let pad_r = (0..dw)
+        .map(|d| (t.first[d] + len_at(d) - sw as isize).max(0) as usize)
         .max()
         .unwrap_or(0);
+    // 每列只算一次「补齐后的起点 + 权重切片」，源行循环里不再查 offsets。
+    let cols: Vec<(usize, &[i32])> = (0..dw)
+        .map(|d| {
+            let lo = t.offsets[d] as usize;
+            let hi = t.offsets[d + 1] as usize;
+            ((t.first[d] + pad_l as isize) as usize, &t.weights[lo..hi])
+        })
+        .collect();
     let mut padded = vec![0u8; pad_l + sw + pad_r];
     for y in 0..sh {
         let row = &src[y * sw..y * sw + sw];
@@ -293,22 +348,18 @@ fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
         padded[pad_l + sw..].fill(row[sw - 1]);
         let dst = &mut out[y * dw..y * dw + dw];
         if t.nonneg {
-            for (d, o) in dst.iter_mut().enumerate() {
-                let start = (t.first[d] + pad_l as isize) as usize;
-                let taps = &padded[start..start + t.w[d].len()];
+            for (o, &(start, ws)) in dst.iter_mut().zip(cols.iter()) {
                 // 双线性权重非负且和恰为 65536：255·65536 < 2²⁵，u32 就够。
                 let mut sum = 0u32;
-                for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
+                for (&px, &wk) in padded[start..].iter().zip(ws) {
                     sum += u32::from(px) * wk as u32;
                 }
                 *o = ((sum + 128) >> 8) as u16;
             }
         } else {
-            for (d, o) in dst.iter_mut().enumerate() {
-                let start = (t.first[d] + pad_l as isize) as usize;
-                let taps = &padded[start..start + t.w[d].len()];
+            for (o, &(start, ws)) in dst.iter_mut().zip(cols.iter()) {
                 let mut sum = 0i64;
-                for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
+                for (&px, &wk) in padded[start..].iter().zip(ws) {
                     sum += i64::from(px) * i64::from(wk);
                 }
                 // 权重 16 位 → 结果是 1/65536 像素；右移 8 得中间平面的 1/256 单位。
@@ -325,12 +376,24 @@ fn v_conv(mid: &[u16], dw: usize, sh: usize, t: &Taps) -> Vec<u8> {
     let dh = t.first.len();
     let mut out = vec![0u8; dw * dh];
     // 抽头在外、像素在内：每行连续读 / 累加（旧写法按像素遍历抽头，每步跨一行）。
+    // 第一根抽头直接写 acc，省掉清零与一趟加；其余抽头再累加（整数加法可交换，结果不变）。
     if t.nonneg {
         // 中间值 ≤ 65280、权重非负且和 65536：最大和 + 2²³ < 2³²，u32 精确。
         let mut acc = vec![0u32; dw];
         for (d, dst) in out.chunks_mut(dw).enumerate() {
-            acc.fill(0);
-            for (k, &wk) in t.w[d].iter().enumerate() {
+            let lo = t.offsets[d] as usize;
+            let hi = t.offsets[d + 1] as usize;
+            let ws = &t.weights[lo..hi];
+            if ws.is_empty() {
+                continue;
+            }
+            let row = at(t.first[d], sh) * dw;
+            let src = &mid[row..row + dw];
+            let wk0 = ws[0] as u32;
+            for (a, &v) in acc.iter_mut().zip(src.iter()) {
+                *a = u32::from(v) * wk0;
+            }
+            for (k, &wk) in ws.iter().enumerate().skip(1) {
                 let row = at(t.first[d] + k as isize, sh) * dw;
                 let src = &mid[row..row + dw];
                 let wk = wk as u32;
@@ -345,8 +408,19 @@ fn v_conv(mid: &[u16], dw: usize, sh: usize, t: &Taps) -> Vec<u8> {
     } else {
         let mut acc = vec![0i64; dw];
         for (d, dst) in out.chunks_mut(dw).enumerate() {
-            acc.fill(0);
-            for (k, &wk) in t.w[d].iter().enumerate() {
+            let lo = t.offsets[d] as usize;
+            let hi = t.offsets[d + 1] as usize;
+            let ws = &t.weights[lo..hi];
+            if ws.is_empty() {
+                continue;
+            }
+            let row = at(t.first[d], sh) * dw;
+            let src = &mid[row..row + dw];
+            let wk0 = i64::from(ws[0]);
+            for (a, &v) in acc.iter_mut().zip(src.iter()) {
+                *a = i64::from(v) * wk0;
+            }
+            for (k, &wk) in ws.iter().enumerate().skip(1) {
                 let row = at(t.first[d] + k as isize, sh) * dw;
                 let src = &mid[row..row + dw];
                 let wk = i64::from(wk);
@@ -481,8 +555,11 @@ mod tests {
             for algo in [Algo::Bilinear, Algo::Bicubic] {
                 let t = Taps::new(dst, src, algo);
                 assert_eq!(t.first.len(), dst);
-                for (d, row) in t.w.iter().enumerate() {
-                    let sum: i32 = row.iter().sum();
+                assert_eq!(t.offsets.len(), dst + 1);
+                for d in 0..dst {
+                    let lo = t.offsets[d] as usize;
+                    let hi = t.offsets[d + 1] as usize;
+                    let sum: i32 = t.weights[lo..hi].iter().sum();
                     assert_eq!(sum, 65536, "{algo:?} {src}->{dst} 第 {d} 个位置的权重和 {sum}");
                 }
             }

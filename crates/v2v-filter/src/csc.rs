@@ -34,7 +34,7 @@
 use v2v_kernel::error::{Error, Result};
 use v2v_kernel::mc::Frame;
 
-use crate::scale::{scale_plane, Algo};
+use crate::scale::{scale_plane_pair, Algo};
 
 // BT.601 limited range，各乘 65536 取整（与 swscale 同一套）。
 const COEF_Y: i32 = 76309; // 1.164383
@@ -128,8 +128,15 @@ pub fn yuv420p_to_rgb24(frame: &Frame) -> Result<Vec<u8>> {
         return Err(Error::Bad("色度平面长度与宽高不符（不是 4:2:0）"));
     }
     // 色度尺寸恰好是整数倍时 1:1 复制，否则双线性放大（与缩放的像素中心同口径）。
-    let u = scale_plane(&frame.u, cw, ch, w, h, Algo::Bilinear);
-    let v = scale_plane(&frame.v, cw, ch, w, h, Algo::Bilinear);
+    let (u, v) = scale_plane_pair(
+        &frame.u,
+        &frame.v,
+        cw,
+        ch,
+        w,
+        h,
+        Algo::Bilinear,
+    );
     yuv444_to_rgb24(&frame.y, &u, &v, w, h)
 }
 
