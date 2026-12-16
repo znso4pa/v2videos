@@ -140,6 +140,7 @@ pub fn edge_emu_into(
 /// ⚠️ 四种相位**分开写**、按**行切片**取源：旧版把相位判断放在内层循环里、
 /// 还用一个逐像素算地址的闭包（每像素 1~4 次带边界检查的索引）。
 /// **算法一字未改**（相加、移位、舍入常数全照旧），所以输出逐字节不变。
+#[inline]
 pub fn put_pixels(
     dst: &mut [u8],
     dstride: usize,
@@ -174,6 +175,31 @@ pub fn put_pixels(
         }
         _ => {}
     }
+    put_rows_generic(
+        dst, dstride, dx, dy, src, sstride, sx, sy, w, h, hx, hy, r1, r2,
+    );
+}
+
+/// 非 8/16 宽度（主要给测试与非常规调用）的通用路径；生产热路径不进这里。
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn put_rows_generic(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    sstride: usize,
+    sx: usize,
+    sy: usize,
+    w: usize,
+    h: usize,
+    hx: bool,
+    hy: bool,
+    r1: u32,
+    r2: u32,
+) {
     // 横向半像素要多读一格（`src_x + w`）；纵向半像素才碰下一行。
     let sw = w + usize::from(hx);
     for y in 0..h {
