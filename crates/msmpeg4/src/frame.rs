@@ -39,7 +39,7 @@ use crate::header::{
     decode012 as v2v_msmpeg4_decode012, parse_frame_header, parse_wmv2_frame, HeaderState,
     PictureType, Wmv2Flags, Wmv2Frame,
 };
-use crate::idct_wmv2::{wmv2_idct_add, wmv2_idct_put};
+use crate::idct_wmv2::{wmv2_idct_add, wmv2_idct_dc_only_put, wmv2_idct_put};
 use crate::intrax8::IntraX8;
 use crate::predict::dc_predict;
 use v2v_kernel::predict::{ac_predict, coded_block_predict, dc_unscale, AcVal};
@@ -1142,10 +1142,14 @@ impl Decoder {
                     // **但 ABT 的两个半块例外** —— 那半块用的是 `simple_idct` 的 4×8 / 8×4。
                     match (mb_intra, block_abt) {
                         (true, _) => {
-                            if wmv2.is_some() {
+                            if !ac_pred && ac_mask == 0 {
+                                if wmv2.is_some() {
+                                    wmv2_idct_dc_only_put(block[0], &mut plane[at..], stride);
+                                } else {
+                                    idct_dc_only_put(block[0], &mut plane[at..], stride);
+                                }
+                            } else if wmv2.is_some() {
                                 wmv2_idct_put(&mut block, &mut plane[at..], stride);
-                            } else if !ac_pred && ac_mask == 0 {
-                                idct_dc_only_put(block[0], &mut plane[at..], stride);
                             } else {
                                 idct_put(&mut block, &mut plane[at..], stride);
                             }

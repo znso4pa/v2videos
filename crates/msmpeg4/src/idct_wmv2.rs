@@ -93,13 +93,21 @@ fn wmv2_idct_col(b: &mut [i16; 64], i: usize) {
     b[i + 56] = ((a0 + a2 - a1 - a5 + (1 << 13)) >> 14) as i16;
 }
 
-fn wmv2_idct(block: &mut [i16; 64]) {
-    if block[1..].iter().all(|&x| x == 0) {
-        let t = ((K0 * block[0] as i32 + 128) >> 8) as i16;
-        let t = (((K0 * t as i32) >> 3) + (1 << 13)) >> 14;
-        *block = [t as i16; 64];
-        return;
+/// 纯 DC 块的像素值（`wmv2_idct_put` 的行列两趟都退化成同一常数）。
+#[inline]
+fn wmv2_dc_value(dc: i16) -> i16 {
+    let t = ((K0 * dc as i32 + 128) >> 8) as i16;
+    ((((K0 * t as i32) >> 3) + (1 << 13)) >> 14) as i16
+}
+
+pub(crate) fn wmv2_idct_dc_only_put(dc: i16, dest: &mut [u8], stride: usize) {
+    let px = wmv2_dc_value(dc).clamp(0, 255) as u8;
+    for row in dest.chunks_mut(stride).take(8) {
+        row[..8].fill(px);
     }
+}
+
+fn wmv2_idct(block: &mut [i16; 64]) {
     for y in 0..8 {
         let mut row: [i16; 8] = block[y * 8..y * 8 + 8].try_into().expect("8 个");
         wmv2_idct_row(&mut row);
@@ -112,6 +120,10 @@ fn wmv2_idct(block: &mut [i16; 64]) {
 
 /// WMV2 的 IDCT + 落位（**覆盖**像素，帧内块用）。
 pub fn wmv2_idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    if block[1..].iter().all(|&x| x == 0) {
+        wmv2_idct_dc_only_put(block[0], dest, stride);
+        return;
+    }
     wmv2_idct(block);
     for y in 0..8 {
         let row = &block[y * 8..y * 8 + 8];
@@ -124,6 +136,15 @@ pub fn wmv2_idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
 
 /// WMV2 的 IDCT + 落位（**加到**已有像素上，帧间块用）。
 pub fn wmv2_idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
+    if block[1..].iter().all(|&x| x == 0) {
+        let v = wmv2_dc_value(block[0]) as i32;
+        for row in dest.chunks_mut(stride).take(8) {
+            for px in &mut row[..8] {
+                *px = (*px as i32 + v).clamp(0, 255) as u8;
+            }
+        }
+        return;
+    }
     wmv2_idct(block);
     for y in 0..8 {
         let row = &block[y * 8..y * 8 + 8];
@@ -151,6 +172,19 @@ mod ref_vectors {
         let mut add = [128u8; 64];
         wmv2_idct_add(&mut b, &mut add, 8);
         assert_eq!(add, want, "wmv2_idct_add 与上游 C 版不一致");
+    }
+
+    #[test]
+    fn dc_only_put_matches_full_idct() {
+        for dc in i16::MIN..=i16::MAX {
+            let mut block = [0i16; 64];
+            block[0] = dc;
+            let mut want = [0u8; 64];
+            wmv2_idct_put(&mut block, &mut want, 8);
+            let mut got = [0u8; 64];
+            wmv2_idct_dc_only_put(dc, &mut got, 8);
+            assert_eq!(got, want, "dc={dc}");
+        }
     }
 
     /// 只有 DC（负）—— 走的是「行变换里 a0 = W0·b0」那条。
