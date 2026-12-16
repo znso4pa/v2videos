@@ -1006,11 +1006,24 @@ impl Decoder {
                         }
 
                         // ---- AC 预测 ----
-                        let nb_xy = if dir == 0 { xy - 1 } else { xy - ac_grid.w };
-                        let neighbor = ac_grid.data[nb_xy];
-                        let mut ac = [0i16; 16];
-                        ac_predict(&mut block, &mut ac, &neighbor, dir, ac_pred);
-                        ac_grid.data[xy] = ac;
+                        if ac_pred {
+                            let nb_xy = if dir == 0 { xy - 1 } else { xy - ac_grid.w };
+                            let neighbor = ac_grid.data[nb_xy];
+                            let mut ac = [0i16; 16];
+                            ac_predict(&mut block, &mut ac, &neighbor, dir, true);
+                            ac_grid.data[xy] = ac;
+                        } else {
+                            // 不预测时也只需把本块首行/首列存进网格给右边/下面用；
+                            // 直接把当前格写满（0 与 8 两格保持网格重置后的 0），
+                            // 省掉读邻居与一次 32 字节中转拷贝。
+                            let ac = &mut ac_grid.data[xy];
+                            for i in 1..8 {
+                                ac[i] = block[i * 8];
+                            }
+                            for i in 1..8 {
+                                ac[8 + i] = block[i];
+                            }
+                        }
 
                         // ---- 帧内 AC 反量化（`i = 1..=nCoeffs`，不含 DC）----
                         // 位置在 AC 预测**之后**、IDCT **之前**。超出范围的系数本来就是 0，
