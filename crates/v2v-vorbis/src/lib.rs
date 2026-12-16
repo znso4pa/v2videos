@@ -441,21 +441,39 @@ fn plan_for<'a>(
 /// 把逐声道 f32 转成交织的 s16（截断到 `[-1, 1)`，四舍五入）。
 ///
 /// 给调用方（CLI / 测试）用：解码器本身只出 f32，**不做量化决策**。
+///
+/// 上下限的夹紧不用写分支：Rust 的浮点→整数 `as` 是**饱和转换**，
+/// `x * 32768` 在 `|x| >= 1` 时四舍五入后正好越过 i16 的端点，由 `as` 夹到
+/// `32767` / `-32768`。NaN 转整数得 0，与旧分支走 `else` 的结果也一样。
+#[inline(always)]
+fn f32_to_s16(x: f32) -> i16 {
+    (x * 32768.0).round() as i16
+}
+
 pub fn planar_to_s16(planar: &[Vec<f32>]) -> Vec<i16> {
     let ch = planar.len();
     let n = planar.first().map(|v| v.len()).unwrap_or(0);
     let mut out = Vec::with_capacity(n * ch);
-    for i in 0..n {
-        for v in planar.iter() {
-            let x = v[i];
-            let s = if x >= 1.0 {
-                32767.0
-            } else if x <= -1.0 {
-                -32768.0
-            } else {
-                (x * 32768.0).round()
-            };
-            out.push(s as i16);
+    match ch {
+        1 => {
+            let a = &planar[0];
+            out.extend(a.iter().map(|&x| f32_to_s16(x)));
+        }
+        2 => {
+            let a = &planar[0];
+            let b = &planar[1];
+            for i in 0..n {
+                out.push(f32_to_s16(a[i]));
+                out.push(f32_to_s16(b[i]));
+            }
+        }
+        0 => {}
+        _ => {
+            for i in 0..n {
+                for v in planar.iter() {
+                    out.push(f32_to_s16(v[i]));
+                }
+            }
         }
     }
     out
