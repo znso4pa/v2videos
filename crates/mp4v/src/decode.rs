@@ -109,6 +109,11 @@ pub struct Decoder {
     /// 第一个样本的 VOP 前面）。
     have_vol: bool,
     prev: Option<Planes>,
+    /// 上一帧的参考平面换下来的那块缓冲 —— 下一帧直接拿来当重建目标（整帧每个
+    /// 宏块都会被 MC / 帧内重建写满，不用清零，也不用每帧重新分配）。
+    scratch: Option<Planes>,
+    /// 上一帧的预测网格（DC/AC/MV）—— 尺寸不变时复用缓冲，只整表 fill 重置。
+    grids: Option<FrameGrids>,
     pw: usize,
     ph: usize,
     mb_w: usize,
@@ -140,6 +145,8 @@ impl Decoder {
             vol,
             have_vol: true,
             prev: None,
+            scratch: None,
+            grids: None,
             pw: mb_w * 16,
             ph: mb_h * 16,
             mb_w,
@@ -168,6 +175,8 @@ impl Decoder {
             },
             have_vol: false,
             prev: None,
+            scratch: None,
+            grids: None,
             pw: 0,
             ph: 0,
             mb_w: 0,
@@ -267,12 +276,13 @@ impl Decoder {
             return Err(Error::Bad("P 帧需要参考帧（先解一帧 I）".into()));
         }
 
-        let mut out = Planes::new(pw, ph);
-        if is_p {
-            out.y.copy_from_slice(&self.prev.as_ref().unwrap().y);
-            out.u.copy_from_slice(&self.prev.as_ref().unwrap().u);
-            out.v.copy_from_slice(&self.prev.as_ref().unwrap().v);
-        }
+        // 复用上一帧换下来的那块缓冲：每个宏块都会被 mc_mb / 帧内重建写满整个
+        // 16×16（+ 色度 8×8×2），所以既不用清零，也不用先把参考帧整帧拷进来。
+        // （中途换 VOL 尺寸时旧缓冲尺寸不对，丢掉重开。）
+        let mut out = match self.scratch.take() {
+            Some(p) if p.pw == pw && p.ph == ph => p,
+            _ => Planes::new(pw, ph),
+        };
 
         let q = qscale as usize;
         let y_dc_scale = tables::Y_DC_SCALE[q] as i32;
@@ -289,14 +299,22 @@ impl Decoder {
         let use_intra_dc_vlc = qscale < intra_dc_threshold;
 
         // DC / AC 预测网格：带 1 格边框，DC 的初值是 **1024**（不是 0）。
-        let mut dc_luma = Grid::with_init(2 * mb_w, 2 * mb_h, 1024i16);
-        let mut dc_cb = Grid::with_init(mb_w, mb_h, 1024i16);
-        let mut dc_cr = Grid::with_init(mb_w, mb_h, 1024i16);
-        let mut ac_luma = Grid::<AcVal>::new(2 * mb_w, 2 * mb_h);
-        let mut ac_cb = Grid::<AcVal>::new(mb_w, mb_h);
-        let mut ac_cr = Grid::<AcVal>::new(mb_w, mb_h);
-        // 运动矢量网格（每宏块一格，边框 0）。
-        let mut mv_grid = Grid::<(i32, i32)>::new(mb_w, mb_h);
+        // 缓冲跨帧复用（还回来整表 fill 重置），尺寸变了就重开。
+        let mut grids = match self.grids.take() {
+            Some(g) if g.mb_w == mb_w && g.mb_h == mb_h => g,
+            _ => FrameGrids::new(mb_w, mb_h),
+        };
+        grids.reset();
+        let FrameGrids {
+            mut dc_luma,
+            mut dc_cb,
+            mut dc_cr,
+            mut ac_luma,
+            mut ac_cb,
+            mut ac_cr,
+            mut mv_grid,
+            ..
+        } = grids;
 
         for mby in 0..mb_h {
             for mbx in 0..mb_w {
@@ -482,8 +500,22 @@ impl Decoder {
         }
 
         let _ = ph;
-        self.prev = Some(out.clone());
-        Ok(crop(out, self.vol.width as usize, self.vol.height as usize))
+        // 换掉上一帧的参考：旧的参考平面直接进下帧的 scratch（少一次整帧 clone）。
+        let old = std::mem::replace(&mut self.prev, Some(out));
+        self.scratch = old;
+        self.grids = Some(FrameGrids {
+            mb_w,
+            mb_h,
+            dc_luma,
+            dc_cb,
+            dc_cr,
+            ac_luma,
+            ac_cb,
+            ac_cr,
+            mv_grid,
+        });
+        let p = self.prev.as_ref().unwrap();
+        Ok(crop(p, self.vol.width as usize, self.vol.height as usize))
     }
 }
 
@@ -523,7 +555,18 @@ fn plane_of(p: &mut Planes, n: usize) -> (&mut [u8], usize) {
 }
 
 /// 裁到真实宽高（`Planes` 是宏块对齐的）。
-fn crop(p: Planes, w: usize, h: usize) -> Frame {
+fn crop(p: &Planes, w: usize, h: usize) -> Frame {
+    // 尺寸与宏块对齐的平面一样大时（720p/1080p 等常见分辨率）整平面一次拷，
+    // 不必逐行 memcpy。
+    if w == p.pw && h == p.ph {
+        return Frame {
+            width: w as u32,
+            height: h as u32,
+            y: p.y.clone(),
+            u: p.u.clone(),
+            v: p.v.clone(),
+        };
+    }
     let mut y = Vec::with_capacity(w * h);
     for r in 0..h {
         y.extend_from_slice(&p.y[r * p.pw..r * p.pw + w]);
@@ -562,6 +605,46 @@ impl<T: Copy + Default> Grid<T> {
     }
     fn idx(&self, gx: usize, gy: usize) -> usize {
         (gy + 1) * self.w + gx + 1
+    }
+}
+
+/// 一帧的预测网格组（DC ×3 / AC ×3 / MV）。跨帧复用：720p 下 AC 三张表合计约 720 KB，
+/// 每帧重新 `vec!` 不止是分配 —— 大块还会落到 mmap，每帧付一次页错误/清零。
+struct FrameGrids {
+    mb_w: usize,
+    mb_h: usize,
+    dc_luma: Grid<i16>,
+    dc_cb: Grid<i16>,
+    dc_cr: Grid<i16>,
+    ac_luma: Grid<AcVal>,
+    ac_cb: Grid<AcVal>,
+    ac_cr: Grid<AcVal>,
+    mv_grid: Grid<(i32, i32)>,
+}
+
+impl FrameGrids {
+    fn new(mb_w: usize, mb_h: usize) -> Self {
+        Self {
+            mb_w,
+            mb_h,
+            dc_luma: Grid::with_init(2 * mb_w, 2 * mb_h, 1024i16),
+            dc_cb: Grid::with_init(mb_w, mb_h, 1024i16),
+            dc_cr: Grid::with_init(mb_w, mb_h, 1024i16),
+            ac_luma: Grid::<AcVal>::new(2 * mb_w, 2 * mb_h),
+            ac_cb: Grid::<AcVal>::new(mb_w, mb_h),
+            ac_cr: Grid::<AcVal>::new(mb_w, mb_h),
+            mv_grid: Grid::<(i32, i32)>::new(mb_w, mb_h),
+        }
+    }
+    /// 每帧初值：DC 是 1024（不是 0），AC/MV 归零。
+    fn reset(&mut self) {
+        self.dc_luma.data.fill(1024);
+        self.dc_cb.data.fill(1024);
+        self.dc_cr.data.fill(1024);
+        self.ac_luma.data.fill(AcVal::default());
+        self.ac_cb.data.fill(AcVal::default());
+        self.ac_cr.data.fill(AcVal::default());
+        self.mv_grid.data.fill((0, 0));
     }
 }
 
