@@ -46,6 +46,9 @@ pub struct Mp4Demuxer<R: Read + Seek> {
     streams: Vec<Stream>,
     tracks: Vec<Track>,
     duration_ms: Option<u64>,
+    /// 底层 reader 的当前位置（`u64::MAX` = 未知）。连续样本不 seek ——
+    /// 底层若是 `BufReader`，一次 `seek` 会把整块缓冲丢掉。
+    cur: u64,
 }
 
 impl<R: Read + Seek> Mp4Demuxer<R> {
@@ -62,6 +65,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             streams,
             tracks,
             duration_ms,
+            cur: u64::MAX,
         })
     }
 
@@ -106,13 +110,18 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         let si = self.tracks[ti].cursor;
         self.tracks[ti].cursor += 1;
         let sref = &self.tracks[ti].samples[si];
-        let mut data = vec![0u8; sref.size as usize];
-        self.r.seek(SeekFrom::Start(sref.offset))?;
+        let (offset, size, key, pts_ms) = (sref.offset, sref.size, sref.key, sref.pts_ms);
+        let stream = self.tracks[ti].stream;
+        let mut data = vec![0u8; size as usize];
+        if self.cur != offset {
+            self.r.seek(SeekFrom::Start(offset))?;
+        }
         self.r.read_exact(&mut data)?;
+        self.cur = offset + u64::from(size);
         Ok(Some(Sample {
-            stream: self.tracks[ti].stream,
-            key_frame: sref.key,
-            timestamp_ms: sref.pts_ms,
+            stream,
+            key_frame: key,
+            timestamp_ms: pts_ms,
             data,
         }))
     }
