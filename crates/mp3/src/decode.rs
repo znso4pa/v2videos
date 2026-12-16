@@ -163,6 +163,11 @@ impl Part<'_, '_> {
         if pos + n as usize > self.end {
             return Err(Error::Eof);
         }
+        // `n == 0` 合法（例如帧内缩放因子位宽 slen 取 0）：旧路走 `bits.u(0)` 会早退回 0；
+        // 直接 `peek_u(0)` 会算 `w >> (64 - shift)`，shift==0 时右移 64 位 → debug panic。
+        if n == 0 {
+            return Ok(0);
+        }
         if n == 1 {
             let byte = self.bits.data()[pos >> 3];
             self.bits.advance(1);
