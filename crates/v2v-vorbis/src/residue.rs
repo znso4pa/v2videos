@@ -24,6 +24,8 @@ pub struct Residue {
     classbook: usize,
     /// `books[分类][pass]`，`-1` 表示这个 pass 不解。
     books: Vec<[i16; 8]>,
+    /// 哪些 pass 在任意分类下真的有码本（`bit p` = pass p 有用）。
+    pass_mask: u8,
 }
 
 impl Residue {
@@ -76,7 +78,15 @@ impl Residue {
                 }
             }
         }
-        Ok(Self { kind, begin, end, partition_size, classifications, classbook, books })
+        let mut pass_mask = 0u8;
+        for row in &books {
+            for (pass, &b) in row.iter().enumerate() {
+                if b >= 0 {
+                    pass_mask |= 1 << pass;
+                }
+            }
+        }
+        Ok(Self { kind, begin, end, partition_size, classifications, classbook, books, pass_mask })
     }
 
     pub fn kind(&self) -> u8 {
@@ -187,6 +197,9 @@ impl Residue {
         classifications.resize(need, 0);
 
         for pass in 0..8 {
+            if self.pass_mask & (1 << pass) == 0 {
+                continue;
+            }
             let mut partition_count = 0usize;
             while partition_count < partitions {
                 if pass == 0 {
