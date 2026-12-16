@@ -669,6 +669,7 @@ mod neon {
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn put_rows_fixed16(
         dst: *mut u8,
@@ -731,6 +732,7 @@ mod neon {
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn put_rows_fixed8(
         dst: *mut u8,
@@ -849,6 +851,7 @@ pub(crate) fn idct_add_rows(rows: &[[i32; 8]; 8], dest: &mut [u8], stride: usize
 /// NEON 定宽（8/16）半像素搬运。调用方先确认跨度覆盖所有读写，
 /// 返回 `false` 表示不能安全走指针路径（交回标量实现）。
 #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+#[inline]
 pub(crate) fn put_pixels_fixed<const W: usize>(
     dst: &mut [u8],
     dstride: usize,
