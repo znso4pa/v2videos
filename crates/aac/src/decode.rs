@@ -248,6 +248,8 @@ impl Decoder {
         let stride = if short { SHORT_LEN } else { LONG_LEN };
         let swb = self.swb(short);
         let max_sfb = ics.max_sfb as usize;
+        let pows = power_table();
+        let gains = gain_table();
         let mut out = vec![0f32; self.frame_len];
         let mut w0 = 0usize;
         for (g, &gl) in window_group_lens(ics).iter().enumerate() {
@@ -257,7 +259,7 @@ impl Decoder {
                     continue;
                 }
                 let sf = ics.scalefactor[g * max_sfb + sfb].clamp(0, 255) as u8;
-                let gain = sf_gain(sf);
+                let gain = gains[sf as usize];
                 let a = swb[sfb] as usize;
                 let b = swb[sfb + 1] as usize;
                 if b > stride || a >= b {
@@ -266,7 +268,11 @@ impl Decoder {
                 for j in 0..gl {
                     let base = (w0 + j) * stride;
                     for k in a..b {
-                        out[base + k] = dequant_one(spec[base + k]) * gain;
+                        let q = spec[base + k];
+                        if q != 0 {
+                            let m = pows[q.unsigned_abs() as usize];
+                            out[base + k] = if q < 0 { (-m) * gain } else { m * gain };
+                        }
                     }
                 }
             }
@@ -862,25 +868,21 @@ fn window_group_lens(ics: &IcsInfo) -> Vec<usize> {
     lens
 }
 
-/// 反量化的定标：`sf_gain(sf) = 2^((sf − 100)/4)`。
+/// `|q|^(4/3)` 的 f32 表：把逐系数的 f64→f32 收成建表时算一次。
+fn power_table() -> &'static [f32] {
+    static POWERS: OnceLock<Vec<f32>> = OnceLock::new();
+    POWERS.get_or_init(|| (0..=8191usize).map(|q| spectral_power(q) as f32).collect())
+}
+
+/// 反量化的定标：`sf_gain(sf) = 2^((sf − 100)/4)`，255 档一次算好。
 ///
 /// ⚠️ 那个 `− 100` 不能漏。编码端 `iq()` 的文档里记着这条踩坑史：漏掉之后
 /// 相对定标全对、只有整体电平错，错得像个固定倍数 —— 看起来像调参问题。
-fn sf_gain(sf: u8) -> f32 {
-    ((f64::from(sf) - 100.0) * 0.25).exp2() as f32
-}
-
-/// 一个量化系数的反量化：`sign(q)·|q|^(4/3)`（`sf` 的定标由调用方乘）。
-fn dequant_one(q: i32) -> f32 {
-    if q == 0 {
-        return 0.0;
-    }
-    let m = spectral_power(q.unsigned_abs() as usize) as f32;
-    if q < 0 {
-        -m
-    } else {
-        m
-    }
+fn gain_table() -> &'static [f32; 256] {
+    static GAINS: OnceLock<[f32; 256]> = OnceLock::new();
+    GAINS.get_or_init(|| {
+        std::array::from_fn(|sf| ((sf as f64 - 100.0) * 0.25).exp2() as f32)
+    })
 }
 
 /// 标度因子 Huffman：`SCALEFACTOR_CODE/BITS`（121 项）→ 索引。
