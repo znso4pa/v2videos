@@ -1144,6 +1144,8 @@ impl Decoder {
                         (true, _) => {
                             if wmv2.is_some() {
                                 wmv2_idct_put(&mut block, &mut plane[at..], stride);
+                            } else if !ac_pred && ac_mask == 0 {
+                                idct_dc_only_put(block[0], &mut plane[at..], stride);
                             } else {
                                 idct_put(&mut block, &mut plane[at..], stride);
                             }
@@ -1231,6 +1233,29 @@ impl Decoder {
             u: crop(&ref_planes.u, pw / 2, w / 2, h / 2),
             v: crop(&ref_planes.v, pw / 2, w / 2, h / 2),
         })
+    }
+}
+
+/// 只有 DC 的块走 `simple_idct` 的**逐位等价快路**：两趟 1D 都退化成同一个常数，
+/// 整块 8×8 像素直接填满，省掉完整的行列变换。
+///
+/// 常数与 bias 取自 `v2v_kernel::idct`（W4 / COL_SHIFT / 列 bias 32）；
+/// `tests::dc_only_idct_matches_kernel` 对全部 i16 DC 值逐一对照 kernel 的 `idct_put`。
+#[inline]
+fn idct_dc_only_value(dc: i16) -> i32 {
+    const W4: u32 = 16383;
+    const COL_SHIFT: u32 = 20;
+    const BIAS: i32 = 32;
+    let t = (((dc as i32) << 3) as u16) as i16 as i32;
+    let init = W4.wrapping_mul((t + BIAS) as u32);
+    (init as i32) >> COL_SHIFT
+}
+
+#[inline]
+fn idct_dc_only_put(dc: i16, dest: &mut [u8], stride: usize) {
+    let px = idct_dc_only_value(dc).clamp(0, 255) as u8;
+    for row in dest.chunks_mut(stride).take(8) {
+        row[..8].fill(px);
     }
 }
 
@@ -2019,6 +2044,20 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dc_only_idct_matches_kernel() {
+        // 全部 16 位 DC 值逐一对照 kernel 的 idct_put（8 个系数位置同时验证）。
+        for dc in i16::MIN..=i16::MAX {
+            let mut block = [0i16; 64];
+            block[0] = dc;
+            let mut want = [0u8; 64];
+            idct_put(&mut block, &mut want, 8);
+            let mut got = [0u8; 64];
+            idct_dc_only_put(dc, &mut got, 8);
+            assert_eq!(got, want, "dc={dc}");
         }
     }
 
