@@ -540,6 +540,159 @@ mod neon {
             }
         }
     }
+
+    // ---- 半像素搬运（put_pixels 的 NEON 版）----
+
+    /// 8 px 宽一行：半像素双抽头平均（`vhadd`/`vrhadd` 与标量公式逐位一致）。
+    #[inline(always)]
+    unsafe fn hpel2_8(a: uint8x8_t, b: uint8x8_t, no_rounding: bool) -> uint8x8_t {
+        unsafe {
+            if no_rounding {
+                vhadd_u8(a, b)
+            } else {
+                vrhadd_u8(a, b)
+            }
+        }
+    }
+
+    /// 8 px 宽一行：四抽头平均 `(a+b+c+d+r2)>>2`（16 位宽算，避免两次舍入差 1）。
+    #[inline(always)]
+    unsafe fn hpel4_8(
+        a: uint8x8_t,
+        b: uint8x8_t,
+        c: uint8x8_t,
+        d: uint8x8_t,
+        r2: uint16x8_t,
+    ) -> uint8x8_t {
+        unsafe {
+            let s = vaddq_u16(vaddq_u16(vaddl_u8(a, b), vaddl_u8(c, d)), r2);
+            vmovn_u16(vshrq_n_u16::<2>(s))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn put_rows_fixed16(
+        dst: *mut u8,
+        dstride: usize,
+        dx: usize,
+        dy: usize,
+        src: *const u8,
+        sstride: usize,
+        sx: usize,
+        sy: usize,
+        h: usize,
+        hx: bool,
+        hy: bool,
+        no_rounding: bool,
+        r2: u16,
+    ) {
+        unsafe {
+            let r2v = vdupq_n_u16(r2);
+            let mut dp = dst.add(dy * dstride + dx);
+            let mut sp = src.add(sy * sstride + sx);
+            match (hx, hy) {
+                (false, false) => {
+                    for _ in 0..h {
+                        vst1q_u8(dp, vld1q_u8(sp));
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (true, false) => {
+                    for _ in 0..h {
+                        let v = hpel2(vld1q_u8(sp), vld1q_u8(sp.add(1)), no_rounding);
+                        vst1q_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (false, true) => {
+                    for _ in 0..h {
+                        let v = hpel2(vld1q_u8(sp), vld1q_u8(sp.add(sstride)), no_rounding);
+                        vst1q_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (true, true) => {
+                    for _ in 0..h {
+                        let v = hpel4(
+                            vld1q_u8(sp),
+                            vld1q_u8(sp.add(1)),
+                            vld1q_u8(sp.add(sstride)),
+                            vld1q_u8(sp.add(sstride + 1)),
+                            r2v,
+                        );
+                        vst1q_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn put_rows_fixed8(
+        dst: *mut u8,
+        dstride: usize,
+        dx: usize,
+        dy: usize,
+        src: *const u8,
+        sstride: usize,
+        sx: usize,
+        sy: usize,
+        h: usize,
+        hx: bool,
+        hy: bool,
+        no_rounding: bool,
+        r2: u16,
+    ) {
+        unsafe {
+            let r2v = vdupq_n_u16(r2);
+            let mut dp = dst.add(dy * dstride + dx);
+            let mut sp = src.add(sy * sstride + sx);
+            match (hx, hy) {
+                (false, false) => {
+                    for _ in 0..h {
+                        vst1_u8(dp, vld1_u8(sp));
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (true, false) => {
+                    for _ in 0..h {
+                        let v = hpel2_8(vld1_u8(sp), vld1_u8(sp.add(1)), no_rounding);
+                        vst1_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (false, true) => {
+                    for _ in 0..h {
+                        let v = hpel2_8(vld1_u8(sp), vld1_u8(sp.add(sstride)), no_rounding);
+                        vst1_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+                (true, true) => {
+                    for _ in 0..h {
+                        let v = hpel4_8(
+                            vld1_u8(sp),
+                            vld1_u8(sp.add(1)),
+                            vld1_u8(sp.add(sstride)),
+                            vld1_u8(sp.add(sstride + 1)),
+                            r2v,
+                        );
+                        vst1_u8(dp, v);
+                        dp = dp.add(dstride);
+                        sp = sp.add(sstride);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 正向 8×8 DCT 的 NEON 入口。
@@ -553,6 +706,84 @@ pub fn fdct_llm_fast(pix: &[i32], stride: usize, out: &mut [i32; 64]) -> bool {
     }
     // SAFETY: 上面两条就是 NEON 版读写的全部前置条件；`out` 是定长 64 个 i32。
     unsafe { neon::fdct_llm(pix.as_ptr(), stride, out.as_mut_ptr()) };
+    true
+}
+
+/// NEON 定宽（8/16）半像素搬运。调用方先确认跨度覆盖所有读写，
+/// 返回 `false` 表示不能安全走指针路径（交回标量实现）。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+pub(crate) fn put_pixels_fixed<const W: usize>(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    sstride: usize,
+    sx: usize,
+    sy: usize,
+    h: usize,
+    hx: bool,
+    hy: bool,
+    r1: u32,
+    r2: u32,
+) -> bool {
+    if W != 8 && W != 16 {
+        return false;
+    }
+    if h == 0 {
+        return true;
+    }
+    let need = W + usize::from(hx);
+    let src_last_row = sy + (h - 1) + usize::from(hy);
+    let src_end = src_last_row
+        .checked_mul(sstride)
+        .and_then(|v| v.checked_add(sx))
+        .and_then(|v| v.checked_add(need));
+    let dst_end = (dy + (h - 1))
+        .checked_mul(dstride)
+        .and_then(|v| v.checked_add(dx))
+        .and_then(|v| v.checked_add(W));
+    let (Some(se), Some(de)) = (src_end, dst_end) else {
+        return false;
+    };
+    if se > src.len() || de > dst.len() {
+        return false;
+    }
+    // SAFETY: 上面已经把源/目标所有行的最大访问偏移与切片长度比过；常量宽度只有 8/16。
+    unsafe {
+        match W {
+            8 => neon::put_rows_fixed8(
+                dst.as_mut_ptr(),
+                dstride,
+                dx,
+                dy,
+                src.as_ptr(),
+                sstride,
+                sx,
+                sy,
+                h,
+                hx,
+                hy,
+                r1 == 0,
+                r2 as u16,
+            ),
+            _ => neon::put_rows_fixed16(
+                dst.as_mut_ptr(),
+                dstride,
+                dx,
+                dy,
+                src.as_ptr(),
+                sstride,
+                sx,
+                sy,
+                h,
+                hx,
+                hy,
+                r1 == 0,
+                r2 as u16,
+            ),
+        }
+    }
     true
 }
 

@@ -166,10 +166,22 @@ pub fn put_pixels(
     // 「逐行拷贝」内联成向量 load/store，而不是每行一次 `memcpy` 调用。
     match w {
         16 => {
+            #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+            if crate::simd::put_pixels_fixed::<16>(
+                dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2,
+            ) {
+                return;
+            }
             put_rows_fixed::<16>(dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2);
             return;
         }
         8 => {
+            #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+            if crate::simd::put_pixels_fixed::<8>(
+                dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2,
+            ) {
+                return;
+            }
             put_rows_fixed::<8>(dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2);
             return;
         }
@@ -558,4 +570,86 @@ pub fn mc_mb(
         no_rounding,
     );
     (p.dxy, emu)
+}
+
+#[cfg(all(test, feature = "unsafe-kernels", target_arch = "aarch64"))]
+mod neon_put_tests {
+    use super::*;
+
+    #[test]
+    fn neon_fixed_rows_match_scalar() {
+        let (sw, sh) = (48usize, 48usize);
+        let src: Vec<u8> = (0..sw * sh).map(|i| (i * 29 % 251) as u8).collect();
+        let (dw, dh) = (48usize, 48usize);
+        for &(w, h) in &[(16usize, 16usize), (8usize, 8usize)] {
+            for dxy in 0..4usize {
+                for no_rounding in [false, true] {
+                    let (hx, hy) = (dxy & 1 != 0, dxy & 2 != 0);
+                    let (r1, r2) = if no_rounding { (0, 1) } else { (1, 2) };
+                    for &(sx, sy) in &[
+                        (0usize, 0usize),
+                        (1, 0),
+                        (0, 1),
+                        (1, 1),
+                        (5, 7),
+                        (sw - w - 2, sh - h - 2),
+                    ] {
+                        for &(dx, dy) in &[(0usize, 0usize), (3, 5), (dw - w, dh - h)] {
+                            let mut got = vec![0u8; dw * dh];
+                            let mut want = vec![0u8; dw * dh];
+                            put_pixels(
+                                &mut got, dw, dx, dy, &src, sw, sx, sy, w, h, dxy, no_rounding,
+                            );
+                            if w == 16 {
+                                put_rows_fixed::<16>(
+                                    &mut want, dw, dx, dy, &src, sw, sx, sy, h, hx, hy, r1, r2,
+                                );
+                            } else {
+                                put_rows_fixed::<8>(
+                                    &mut want, dw, dx, dy, &src, sw, sx, sy, h, hx, hy, r1, r2,
+                                );
+                            }
+                            assert_eq!(
+                                got, want,
+                                "w={w} dxy={dxy} nr={no_rounding} src=({sx},{sy}) dst=({dx},{dy})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neon_fixed_rows_match_scalar_on_edge_buffers() {
+        // 边缘复制的 scratch：源 stride 恰好等于 17（16+hx），目标紧贴行距。
+        let src: Vec<u8> = (0..17 * 17).map(|i| (i * 17 % 253) as u8).collect();
+        for dxy in 0..4usize {
+            for no_rounding in [false, true] {
+                let (hx, hy) = (dxy & 1 != 0, dxy & 2 != 0);
+                let (r1, r2) = if no_rounding { (0, 1) } else { (1, 2) };
+                let mut got = vec![0u8; 16 * 16];
+                let mut want = vec![0u8; 16 * 16];
+                put_pixels(&mut got, 16, 0, 0, &src, 17, 0, 0, 16, 16, dxy, no_rounding);
+                put_rows_fixed::<16>(
+                    &mut want, 16, 0, 0, &src, 17, 0, 0, 16, hx, hy, r1, r2,
+                );
+                assert_eq!(got, want, "dxy={dxy} nr={no_rounding}");
+            }
+        }
+        let src8: Vec<u8> = (0..9 * 9).map(|i| (i * 13 % 251) as u8).collect();
+        for dxy in 0..4usize {
+            for no_rounding in [false, true] {
+                let (hx, hy) = (dxy & 1 != 0, dxy & 2 != 0);
+                let (r1, r2) = if no_rounding { (0, 1) } else { (1, 2) };
+                let mut got = vec![0u8; 8 * 8];
+                let mut want = vec![0u8; 8 * 8];
+                put_pixels(&mut got, 8, 0, 0, &src8, 9, 0, 0, 8, 8, dxy, no_rounding);
+                put_rows_fixed::<8>(
+                    &mut want, 8, 0, 0, &src8, 9, 0, 0, 8, hx, hy, r1, r2,
+                );
+                assert_eq!(got, want, "chroma dxy={dxy} nr={no_rounding}");
+            }
+        }
+    }
 }
