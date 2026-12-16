@@ -35,15 +35,15 @@ fn sub<const L: usize>(a: [u32; L], b: [u32; L]) -> [u32; L] {
     std::array::from_fn(|i| a[i].wrapping_sub(b[i]))
 }
 
-/// 行变换（原地）。只有直流时走捷径。
-fn idct_row(row: &mut [i16; 8]) {
+/// 行变换（原地）。只有直流时走捷径；返回该行是否有非零输出。
+fn idct_row(row: &mut [i16; 8]) -> bool {
     if row[1] == 0 && row[2] == 0 && row[3] == 0 && row[4] == 0 && row[5] == 0 && row[6] == 0
         && row[7] == 0
     {
         // temp = (row[0] << DC_SHIFT) & 0xffff，八份
         let t = (((row[0] as i32) << DC_SHIFT) as u16) as i16;
         *row = [t; 8];
-        return;
+        return t != 0;
     }
 
     let mut a0 = mul(W4, row[0]).wrapping_add(1 << (ROW_SHIFT - 1));
@@ -79,14 +79,23 @@ fn idct_row(row: &mut [i16; 8]) {
     }
 
     let s = ROW_SHIFT;
-    row[0] = ((a0.wrapping_add(b0)) as i32 >> s) as i16;
-    row[7] = ((a0.wrapping_sub(b0)) as i32 >> s) as i16;
-    row[1] = ((a1.wrapping_add(b1)) as i32 >> s) as i16;
-    row[6] = ((a1.wrapping_sub(b1)) as i32 >> s) as i16;
-    row[2] = ((a2.wrapping_add(b2)) as i32 >> s) as i16;
-    row[5] = ((a2.wrapping_sub(b2)) as i32 >> s) as i16;
-    row[3] = ((a3.wrapping_add(b3)) as i32 >> s) as i16;
-    row[4] = ((a3.wrapping_sub(b3)) as i32 >> s) as i16;
+    let o0 = ((a0.wrapping_add(b0)) as i32 >> s) as i16;
+    let o7 = ((a0.wrapping_sub(b0)) as i32 >> s) as i16;
+    let o1 = ((a1.wrapping_add(b1)) as i32 >> s) as i16;
+    let o6 = ((a1.wrapping_sub(b1)) as i32 >> s) as i16;
+    let o2 = ((a2.wrapping_add(b2)) as i32 >> s) as i16;
+    let o5 = ((a2.wrapping_sub(b2)) as i32 >> s) as i16;
+    let o3 = ((a3.wrapping_add(b3)) as i32 >> s) as i16;
+    let o4 = ((a3.wrapping_sub(b3)) as i32 >> s) as i16;
+    row[0] = o0;
+    row[7] = o7;
+    row[1] = o1;
+    row[6] = o6;
+    row[2] = o2;
+    row[5] = o5;
+    row[3] = o3;
+    row[4] = o4;
+    (o0 | o1 | o2 | o3 | o4 | o5 | o6 | o7) != 0
 }
 
 #[inline]
@@ -94,29 +103,23 @@ fn clip(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// 行变换 + 统计哪些行非零；全块为零时返回 `None`。
-fn idct_prepare(block: &mut [i16; 64]) -> Option<[bool; 8]> {
-    // 行（**原地**：原来每行先拷进临时数组、算完再拷回去 —— 每块 16 次 16 字节拷贝）
-    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
-    crate::simd::idct_rows(block);
-    #[cfg(not(all(feature = "unsafe-kernels", target_arch = "aarch64")))]
+/// 行变换 + 统计哪些行非零；返回按行位的掩码（0 = 全块为零）。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+fn idct_prepare(block: &mut [i16; 64]) -> u8 {
+    crate::simd::idct_rows(block)
+}
+
+/// 行变换 + 统计哪些行非零；返回按行位的掩码（0 = 全块为零）。
+#[cfg(not(all(feature = "unsafe-kernels", target_arch = "aarch64")))]
+fn idct_prepare(block: &mut [i16; 64]) -> u8 {
+    let mut mask = 0u8;
     for y in 0..8 {
         let row: &mut [i16; 8] = (&mut block[y * 8..y * 8 + 8]).try_into().unwrap();
-        idct_row(row);
+        if idct_row(row) {
+            mask |= 1 << y;
+        }
     }
-
-    // 行变换之后很多整行是零（稀疏的 DQT/DCT 块）。全部列共享这 8 个「这行是否有
-    // 非零」的判据：为零的行在下面的线性组合里加/减的全是 0（模 2^32 恒等，
-    // 与逐项算再相加**逐位相同**），直接跳过能省下这一行的乘法。
-    let mut nz = [false; 8];
-    let mut any = false;
-    for j in 0..8 {
-        let row = &block[j * 8..j * 8 + 8];
-        let n = row.iter().any(|&v| v != 0);
-        nz[j] = n;
-        any |= n;
-    }
-    any.then_some(nz)
+    mask
 }
 
 /// 完整的 8×8 反变换：先逐行、再逐列，返回**行优先**的 8×8 输出。
@@ -124,23 +127,24 @@ fn idct_prepare(block: &mut [i16; 64]) -> Option<[bool; 8]> {
 /// `put` 与 `add` 的唯一差别就在最后一步怎么用这些值 —— 前面（含列方向的 bias
 /// `(1 << (COL_SHIFT-1))/W4` = 32）完全一样，所以两趟共用这一个函数。
 fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
-    match idct_prepare(block) {
-        Some(nz) => idct_columns(block, &nz),
-        None => [[0; 8]; 8],
+    let mask = idct_prepare(block);
+    if mask == 0 {
+        return [[0; 8]; 8];
     }
+    idct_columns(block, mask)
 }
 
 /// 列方向 8 点 IDCT（4 列一批）。开了 `unsafe-kernels` 且是 aarch64 时走 NEON。
 #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
-fn idct_columns(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
+fn idct_columns(block: &[i16; 64], mask: u8) -> [[i32; 8]; 8] {
     let mut rows = [[0i32; 8]; 8];
-    crate::simd::idct_columns(block, nz, &mut rows);
+    crate::simd::idct_columns(block, mask, &mut rows);
     rows
 }
 
 #[cfg(not(all(feature = "unsafe-kernels", target_arch = "aarch64")))]
-fn idct_columns(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
-    idct_columns_scalar(block, nz)
+fn idct_columns(block: &[i16; 64], mask: u8) -> [[i32; 8]; 8] {
+    idct_columns_scalar(block, mask)
 }
 
 /// 纯标量列变换 —— 也是 NEON 版的逐位 oracle。
@@ -148,7 +152,8 @@ fn idct_columns(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
     all(feature = "unsafe-kernels", target_arch = "aarch64"),
     allow(dead_code)
 )]
-fn idct_columns_scalar(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
+fn idct_columns_scalar(block: &[i16; 64], mask: u8) -> [[i32; 8]; 8] {
+    let nz = |j: usize| mask & (1 << j) != 0;
     // 列：**4 列一批**（通道 = 列）。每个「系数 j 在 4 列上的值」正好是
     // `block[j*8 + off .. +4]` 这 4 个连续 i16 —— 一次向量加载就够，
     // 不用先把块拷成通道数组（上一版就是被那次拷贝吃掉了收益）。
@@ -162,51 +167,51 @@ fn idct_columns_scalar(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
             std::array::from_fn(|l| mul(w, block[j * 8 + off + l]))
         };
         let zero = [0u32; 4];
-        let init: [u32; 4] = if nz[0] {
+        let init: [u32; 4] = if nz(0) {
             std::array::from_fn(|l| W4.wrapping_mul((block[off + l] as i32 + bias) as u32))
         } else {
             [bias_term; 4]
         };
         let (mut a0, mut a1, mut a2, mut a3) = (init, init, init, init);
-        if nz[2] {
+        if nz(2) {
             let (t2a, t2b) = (t(2, W2), t(2, W6));
             a0 = add(a0, t2a);
             a1 = add(a1, t2b);
             a2 = sub(a2, t2b);
             a3 = sub(a3, t2a);
         }
-        let (mut b0, mut b1, mut b2, mut b3) = if nz[1] {
+        let (mut b0, mut b1, mut b2, mut b3) = if nz(1) {
             (t(1, W1), t(1, W3), t(1, W5), t(1, W7))
         } else {
             (zero, zero, zero, zero)
         };
-        if nz[3] {
+        if nz(3) {
             b0 = add(b0, t(3, W3));
             b1 = sub(b1, t(3, W7));
             b2 = sub(b2, t(3, W1));
             b3 = sub(b3, t(3, W5));
         }
-        if nz[4] {
+        if nz(4) {
             let t4 = t(4, W4);
             a0 = add(a0, t4);
             a1 = sub(a1, t4);
             a2 = sub(a2, t4);
             a3 = add(a3, t4);
         }
-        if nz[5] {
+        if nz(5) {
             b0 = add(b0, t(5, W5));
             b1 = sub(b1, t(5, W1));
             b2 = add(b2, t(5, W7));
             b3 = add(b3, t(5, W3));
         }
-        if nz[6] {
+        if nz(6) {
             let t6 = t(6, W6);
             a0 = add(a0, t6);
             a1 = sub(a1, t(6, W2));
             a2 = add(a2, t(6, W2));
             a3 = sub(a3, t6);
         }
-        if nz[7] {
+        if nz(7) {
             b0 = add(b0, t(7, W7));
             b1 = sub(b1, t(7, W5));
             b2 = add(b2, t(7, W3));
@@ -386,7 +391,7 @@ fn idct4col_add(dest: &mut [u8], stride: usize, col: &[i16; 4]) {
 pub fn idct84_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
     for y in 0..4 {
         let mut row: [i16; 8] = block[y * 8..y * 8 + 8].try_into().expect("8 个");
-        idct_row(&mut row);
+        let _ = idct_row(&mut row);
         block[y * 8..y * 8 + 8].copy_from_slice(&row);
     }
     for x in 0..8 {
@@ -556,11 +561,12 @@ mod tests {
             let na = idct_prepare(&mut a);
             let nb = idct_prepare(&mut b);
             assert_eq!(na, nb);
-            if let Some(nz) = na {
-                assert_eq!(a, b);
+            assert_eq!(a, b);
+            if na != 0 {
+                let nz = na;
                 let mut rows_n = [[0i32; 8]; 8];
-                crate::simd::idct_columns(&a, &nz, &mut rows_n);
-                let rows_s = idct_columns_scalar(&b, &nz);
+                crate::simd::idct_columns(&a, nz, &mut rows_n);
+                let rows_s = idct_columns_scalar(&b, nz);
                 assert_eq!(rows_n, rows_s, "round={round}");
             }
         }
@@ -595,11 +601,15 @@ mod tests {
             }
             let mut a = block;
             let mut b = block;
-            crate::simd::idct_rows(&mut a);
+            let mask_n = crate::simd::idct_rows(&mut a);
+            let mut mask_s = 0u8;
             for y in 0..8 {
                 let row: &mut [i16; 8] = (&mut b[y * 8..y * 8 + 8]).try_into().unwrap();
-                idct_row(row);
+                if idct_row(row) {
+                    mask_s |= 1 << y;
+                }
             }
+            assert_eq!(mask_n, mask_s, "mask round={round}");
             assert_eq!(a, b, "round={round}");
         }
     }

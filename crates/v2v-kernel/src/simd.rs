@@ -311,12 +311,12 @@ mod neon {
 
     /// 列方向 8 点 IDCT —— 算术与 `idct.rs::idct_columns_scalar` 逐项相同
     /// （wrapping 乘法/加减 + 算术右移 20），只是 8 列同时做。
-    pub unsafe fn idct_columns(block: *const i16, nz: *const bool, rows: *mut i32) {
+    pub unsafe fn idct_columns(block: *const i16, mask: u8, rows: *mut i32) {
         use crate::idct::{COL_SHIFT, W1, W2, W3, W4, W5, W6, W7};
         unsafe {
             let bias = ((1 << (COL_SHIFT - 1)) / W4) as i32;
             let bias_term = W4.wrapping_mul(bias as u32) as i32;
-            let nz = |j: usize| *nz.add(j);
+            let nz = |j: usize| mask & (1 << j) != 0;
             let init = if nz(0) {
                 load_row8(block, 0)
                     .add(V8::splat(bias))
@@ -543,7 +543,7 @@ mod neon {
 
     /// 行方向 8 点 IDCT。把 a0..a3 / b0..b3 放进 4 个 i32 车道的向量里，
     /// 每个系数只做一次 `dup + mul + add`；DC-only 行保留标量的 `<< DC_SHIFT` 捷径。
-    pub unsafe fn idct_rows(block: *mut i16) {
+    pub unsafe fn idct_rows(block: *mut i16) -> u8 {
         use crate::idct::{DC_SHIFT, ROW_SHIFT, W1, W2, W3, W4, W5, W6, W7};
         const C2: [i32; 4] = [W2 as i32, W6 as i32, -(W6 as i32), -(W2 as i32)];
         const C1: [i32; 4] = [W1 as i32, W3 as i32, W5 as i32, W7 as i32];
@@ -562,6 +562,7 @@ mod neon {
             let c5 = vld1q_s32(C5.as_ptr());
             let c6 = vld1q_s32(C6.as_ptr());
             let c7 = vld1q_s32(C7.as_ptr());
+            let mut mask = 0u8;
             for y in 0..8usize {
                 let row = block.add(y * 8);
                 let r0 = *row as i32;
@@ -575,6 +576,9 @@ mod neon {
                 if r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 && r7 == 0 {
                     let t = ((r0 << DC_SHIFT) as u16) as i16;
                     vst1q_s16(row, vdupq_n_s16(t));
+                    if t != 0 {
+                        mask |= 1 << y;
+                    }
                     continue;
                 }
                 let mut a = vaddq_s32(vmulq_s32(vdupq_n_s32(r0), w4v), bias);
@@ -592,8 +596,13 @@ mod neon {
                 let drev = vextq_s32::<2>(vrev64q_s32(d), vrev64q_s32(d));
                 let s16 = vmovn_s32(s);
                 let d16 = vmovn_s32(drev);
-                vst1q_s16(row, vcombine_s16(s16, d16));
+                let out = vcombine_s16(s16, d16);
+                vst1q_s16(row, out);
+                if vmaxvq_u16(vreinterpretq_u16_s16(out)) != 0 {
+                    mask |= 1 << y;
+                }
             }
+            mask
         }
     }
 
@@ -845,22 +854,18 @@ pub(crate) fn put_pixels_fixed<const W: usize>(
 
 /// NEON 行方向 8 点 IDCT（每个非 DC 行在 4 个 i32 车道上并行算 a0..a3 / b0..b3）。
 #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
-pub(crate) fn idct_rows(block: &mut [i16; 64]) {
+pub(crate) fn idct_rows(block: &mut [i16; 64]) -> u8 {
     // SAFETY: `block` 是定长 64 的数组，NEON 只按 8 行 × 8 个 i16 读写。
     unsafe { neon::idct_rows(block.as_mut_ptr()) }
 }
 
 /// NEON 列方向 8 点 IDCT（4 列 x 2 组，逐位对齐标量 `idct_columns_scalar`）。
 #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
-pub(crate) fn idct_columns(block: &[i16; 64], nz: &[bool; 8], rows: &mut [[i32; 8]; 8]) {
-    // SAFETY: `block` 定长 64、`nz` 定长 8、`rows` 定长 8x8，指针都在各自范围内。
+pub(crate) fn idct_columns(block: &[i16; 64], mask: u8, rows: &mut [[i32; 8]; 8]) {
+    // SAFETY: `block` 定长 64、`rows` 定长 8x8，指针都在各自范围内。
     unsafe {
-        neon::idct_columns(
-            block.as_ptr(),
-            nz.as_ptr(),
-            rows.as_mut_ptr().cast::<i32>(),
-        )
-    };
+        neon::idct_columns(block.as_ptr(), mask, rows.as_mut_ptr().cast::<i32>());
+    }
 }
 
 #[cfg(test)]
