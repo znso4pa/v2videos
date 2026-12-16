@@ -7,16 +7,16 @@
 //! 定标与真 IDCT 同口径 —— 所以 `F(0,0)=8` 的直流块解出来恒为 `1`。
 
 // 1D 变换的常数：cos(iπ/16)·√2·(1<<14) + 0.5
-const W1: u32 = 22725;
-const W2: u32 = 21407;
-const W3: u32 = 19266;
-const W4: u32 = 16383;
-const W5: u32 = 12873;
-const W6: u32 = 8867;
-const W7: u32 = 4520;
+pub(crate) const W1: u32 = 22725;
+pub(crate) const W2: u32 = 21407;
+pub(crate) const W3: u32 = 19266;
+pub(crate) const W4: u32 = 16383;
+pub(crate) const W5: u32 = 12873;
+pub(crate) const W6: u32 = 8867;
+pub(crate) const W7: u32 = 4520;
 
 const ROW_SHIFT: u32 = 11;
-const COL_SHIFT: u32 = 20;
+pub(crate) const COL_SHIFT: u32 = 20;
 const DC_SHIFT: u32 = 3;
 
 /// `(SUINT)w * x` —— 系数可正可负，按 C 的无符号回绕语义。
@@ -94,11 +94,8 @@ fn clip(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// 完整的 8×8 反变换：先逐行、再逐列，返回**行优先**的 8×8 输出。
-///
-/// `put` 与 `add` 的唯一差别就在最后一步怎么用这些值 —— 前面（含列方向的 bias
-/// `(1 << (COL_SHIFT-1))/W4` = 32）完全一样，所以两趟共用这一个函数。
-fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
+/// 行变换 + 统计哪些行非零；全块为零时返回 `None`。
+fn idct_prepare(block: &mut [i16; 64]) -> Option<[bool; 8]> {
     // 行（**原地**：原来每行先拷进临时数组、算完再拷回去 —— 每块 16 次 16 字节拷贝）
     for y in 0..8 {
         let row: &mut [i16; 8] = (&mut block[y * 8..y * 8 + 8]).try_into().unwrap();
@@ -116,10 +113,39 @@ fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
         nz[j] = n;
         any |= n;
     }
-    if !any {
-        return [[0; 8]; 8];
-    }
+    any.then_some(nz)
+}
 
+/// 完整的 8×8 反变换：先逐行、再逐列，返回**行优先**的 8×8 输出。
+///
+/// `put` 与 `add` 的唯一差别就在最后一步怎么用这些值 —— 前面（含列方向的 bias
+/// `(1 << (COL_SHIFT-1))/W4` = 32）完全一样，所以两趟共用这一个函数。
+fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
+    match idct_prepare(block) {
+        Some(nz) => idct_columns(block, &nz),
+        None => [[0; 8]; 8],
+    }
+}
+
+/// 列方向 8 点 IDCT（4 列一批）。开了 `unsafe-kernels` 且是 aarch64 时走 NEON。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+fn idct_columns(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
+    let mut rows = [[0i32; 8]; 8];
+    crate::simd::idct_columns(block, nz, &mut rows);
+    rows
+}
+
+#[cfg(not(all(feature = "unsafe-kernels", target_arch = "aarch64")))]
+fn idct_columns(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
+    idct_columns_scalar(block, nz)
+}
+
+/// 纯标量列变换 —— 也是 NEON 版的逐位 oracle。
+#[cfg_attr(
+    all(feature = "unsafe-kernels", target_arch = "aarch64"),
+    allow(dead_code)
+)]
+fn idct_columns_scalar(block: &[i16; 64], nz: &[bool; 8]) -> [[i32; 8]; 8] {
     // 列：**4 列一批**（通道 = 列）。每个「系数 j 在 4 列上的值」正好是
     // `block[j*8 + off .. +4]` 这 4 个连续 i16 —— 一次向量加载就够，
     // 不用先把块拷成通道数组（上一版就是被那次拷贝吃掉了收益）。
@@ -497,6 +523,42 @@ mod tests {
                     got[i],
                     want_v
                 );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    #[test]
+    fn neon_columns_match_scalar() {
+        let mut state = 0x1234_abcd_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 12) as i32) as i16
+        };
+        for round in 0..500 {
+            let mut block = [0i16; 64];
+            for c in block.iter_mut() {
+                *c = next();
+            }
+            // 掺入一些零行与极端值，覆盖稀疏捷径和 32 位回绕。
+            if round % 3 == 0 {
+                for v in 2..4 {
+                    for l in 0..8 {
+                        block[v * 8 + l] = 0;
+                    }
+                }
+            }
+            let mut a = block;
+            let mut b = block;
+            let na = idct_prepare(&mut a);
+            let nb = idct_prepare(&mut b);
+            assert_eq!(na, nb);
+            if let Some(nz) = na {
+                assert_eq!(a, b);
+                let mut rows_n = [[0i32; 8]; 8];
+                crate::simd::idct_columns(&a, &nz, &mut rows_n);
+                let rows_s = idct_columns_scalar(&b, &nz);
+                assert_eq!(rows_n, rows_s, "round={round}");
             }
         }
     }

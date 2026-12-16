@@ -287,6 +287,117 @@ mod neon {
         unsafe fn rshr<const N: i32>(self) -> Self {
             unsafe { V8(vrshrq_n_s32::<N>(self.0), vrshrq_n_s32::<N>(self.1)) }
         }
+        #[inline(always)]
+        unsafe fn ashr<const N: i32>(self) -> Self {
+            unsafe { V8(vshrq_n_s32::<N>(self.0), vshrq_n_s32::<N>(self.1)) }
+        }
+        #[inline(always)]
+        unsafe fn splat(k: i32) -> Self {
+            unsafe {
+                let v = vdupq_n_s32(k);
+                V8(v, v)
+            }
+        }
+    }
+
+    /// 一行 8 个 i16 系数 -> 8 个 i32 车道（低 4 列 / 高 4 列）。
+    #[inline(always)]
+    unsafe fn load_row8(block: *const i16, j: usize) -> V8 {
+        unsafe {
+            let v = vld1q_s16(block.add(j * 8));
+            V8(vmovl_s16(vget_low_s16(v)), vmovl_high_s16(v))
+        }
+    }
+
+    /// 列方向 8 点 IDCT —— 算术与 `idct.rs::idct_columns_scalar` 逐项相同
+    /// （wrapping 乘法/加减 + 算术右移 20），只是 8 列同时做。
+    pub unsafe fn idct_columns(block: *const i16, nz: *const bool, rows: *mut i32) {
+        use crate::idct::{COL_SHIFT, W1, W2, W3, W4, W5, W6, W7};
+        unsafe {
+            let bias = ((1 << (COL_SHIFT - 1)) / W4) as i32;
+            let bias_term = W4.wrapping_mul(bias as u32) as i32;
+            let nz = |j: usize| *nz.add(j);
+            let init = if nz(0) {
+                load_row8(block, 0)
+                    .add(V8::splat(bias))
+                    .mul(W4 as i32)
+            } else {
+                V8::splat(bias_term)
+            };
+            let zero = V8::splat(0);
+            let (mut a0, mut a1, mut a2, mut a3) = (init, init, init, init);
+            if nz(2) {
+                let r2 = load_row8(block, 2);
+                let (t2a, t2b) = (r2.mul(W2 as i32), r2.mul(W6 as i32));
+                a0 = a0.add(t2a);
+                a1 = a1.add(t2b);
+                a2 = a2.sub(t2b);
+                a3 = a3.sub(t2a);
+            }
+            let (mut b0, mut b1, mut b2, mut b3) = if nz(1) {
+                let r1 = load_row8(block, 1);
+                (
+                    r1.mul(W1 as i32),
+                    r1.mul(W3 as i32),
+                    r1.mul(W5 as i32),
+                    r1.mul(W7 as i32),
+                )
+            } else {
+                (zero, zero, zero, zero)
+            };
+            if nz(3) {
+                let r3 = load_row8(block, 3);
+                b0 = b0.add(r3.mul(W3 as i32));
+                b1 = b1.sub(r3.mul(W7 as i32));
+                b2 = b2.sub(r3.mul(W1 as i32));
+                b3 = b3.sub(r3.mul(W5 as i32));
+            }
+            if nz(4) {
+                let t4 = load_row8(block, 4).mul(W4 as i32);
+                a0 = a0.add(t4);
+                a1 = a1.sub(t4);
+                a2 = a2.sub(t4);
+                a3 = a3.add(t4);
+            }
+            if nz(5) {
+                let r5 = load_row8(block, 5);
+                b0 = b0.add(r5.mul(W5 as i32));
+                b1 = b1.sub(r5.mul(W1 as i32));
+                b2 = b2.add(r5.mul(W7 as i32));
+                b3 = b3.add(r5.mul(W3 as i32));
+            }
+            if nz(6) {
+                let r6 = load_row8(block, 6);
+                let t6 = r6.mul(W6 as i32);
+                let t2 = r6.mul(W2 as i32);
+                a0 = a0.add(t6);
+                a1 = a1.sub(t2);
+                a2 = a2.add(t2);
+                a3 = a3.sub(t6);
+            }
+            if nz(7) {
+                let r7 = load_row8(block, 7);
+                b0 = b0.add(r7.mul(W7 as i32));
+                b1 = b1.sub(r7.mul(W5 as i32));
+                b2 = b2.add(r7.mul(W3 as i32));
+                b3 = b3.sub(r7.mul(W1 as i32));
+            }
+            let sum = [
+                a0.add(b0),
+                a1.add(b1),
+                a2.add(b2),
+                a3.add(b3),
+                a3.sub(b3),
+                a2.sub(b2),
+                a1.sub(b1),
+                a0.sub(b0),
+            ];
+            for (j, v) in sum.into_iter().enumerate() {
+                let v = v.ashr::<{ COL_SHIFT as i32 }>();
+                vst1q_s32(rows.add(j * 8), v.0);
+                vst1q_s32(rows.add(j * 8 + 4), v.1);
+            }
+        }
     }
 
     /// 4×4 i32 转置（输入 4 行，输出 4 列）。
@@ -443,6 +554,19 @@ pub fn fdct_llm_fast(pix: &[i32], stride: usize, out: &mut [i32; 64]) -> bool {
     // SAFETY: 上面两条就是 NEON 版读写的全部前置条件；`out` 是定长 64 个 i32。
     unsafe { neon::fdct_llm(pix.as_ptr(), stride, out.as_mut_ptr()) };
     true
+}
+
+/// NEON 列方向 8 点 IDCT（4 列 x 2 组，逐位对齐标量 `idct_columns_scalar`）。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+pub(crate) fn idct_columns(block: &[i16; 64], nz: &[bool; 8], rows: &mut [[i32; 8]; 8]) {
+    // SAFETY: `block` 定长 64、`nz` 定长 8、`rows` 定长 8x8，指针都在各自范围内。
+    unsafe {
+        neon::idct_columns(
+            block.as_ptr(),
+            nz.as_ptr(),
+            rows.as_mut_ptr().cast::<i32>(),
+        )
+    };
 }
 
 #[cfg(test)]
