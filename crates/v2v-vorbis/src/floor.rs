@@ -398,10 +398,33 @@ fn render_line<const SCALED: bool>(
     let adx = (x1 - x0) as i32;
     let ady = dy.abs();
     let base = dy / adx;
+    // `dy == 0`：整段是水平线，表值恒定，内层不需要逐点跟踪 `y` 与余数。
+    // 这也是最高频段最常见的形状，乘法一趟就能向量化。
+    if dy == 0 {
+        let v = table[db_index(y0)];
+        if SCALED {
+            for (o, &s) in out[x0..x1].iter_mut().zip(&spec[x0..x1]) {
+                *o = v * s;
+            }
+        } else {
+            out[x0..x1].fill(v);
+        }
+        return;
+    }
     // 原版的 `sy = base ± 1`，也就是「走一步 = `base`，再额外 ±1」。把那个 ±1 拆出来，
     // 内层就不需要分支了 —— 见下面的 `bump`。
     let sign = if dy < 0 { -1 } else { 1 };
     let ady = ady - base.abs() * adx;
+    // `ady == 0`：斜率是整数，没有余数要摊，同样省掉 `err` / `bump`。
+    if ady == 0 {
+        let mut y = y0;
+        for x in x0..x1 {
+            let v = table[db_index(y)];
+            out[x] = if SCALED { v * spec[x] } else { v };
+            y += base;
+        }
+        return;
+    }
 
     let mut y = y0;
     let mut err = 0i32;
