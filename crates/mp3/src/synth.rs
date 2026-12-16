@@ -204,7 +204,7 @@ fn synthesis_vector(slot: &[f64; 32], weights: &[f64; 31], out: &mut [f64]) {
 /// 展开小变换，避免每个时隙都递归调用并重算边界。
 macro_rules! dct_step {
     ($name:ident, $smaller:ident, $n:literal, $half:literal) => {
-        #[inline]
+        #[inline(always)]
         fn $name(input: &[f64; $n], weights: &[f64; 31]) -> [f64; $n] {
             let sums = std::array::from_fn(|i| input[i] + input[$n - 1 - i]);
             let differences =
@@ -221,7 +221,7 @@ macro_rules! dct_step {
     };
 }
 
-#[inline]
+#[inline(always)]
 fn dct_2(input: &[f64; 2], weights: &[f64; 31]) -> [f64; 2] {
     [input[0] + input[1], (input[0] - input[1]) * weights[0]]
 }
