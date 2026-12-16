@@ -68,6 +68,7 @@ fn wmv2_idct_row(b: &mut [i16; 8]) {
 
 /// WMV2 的 1D **列**变换（原地）—— `i` 是列号，走 `b[i], b[i+8], …`。
 fn wmv2_idct_col(b: &mut [i16; 64], i: usize) {
+    let i = i & 7;
     let g = |k: usize| b[i + 8 * k] as i32;
     let (v0, v1, v2, v3, v4, v5, v6, v7) = (g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
     // `+4) >> 3` 是**精度扩展**：把行变换的输出放大 3 位再算，最后统一 `>> 14`。
@@ -108,10 +109,9 @@ pub(crate) fn wmv2_idct_dc_only_put(dc: i16, dest: &mut [u8], stride: usize) {
 }
 
 fn wmv2_idct(block: &mut [i16; 64]) {
-    for y in 0..8 {
-        let mut row: [i16; 8] = block[y * 8..y * 8 + 8].try_into().expect("8 个");
-        wmv2_idct_row(&mut row);
-        block[y * 8..y * 8 + 8].copy_from_slice(&row);
+    for row in block.chunks_exact_mut(8) {
+        let row: &mut [i16; 8] = row.try_into().expect("8 个");
+        wmv2_idct_row(row);
     }
     for x in 0..8 {
         wmv2_idct_col(block, x);
