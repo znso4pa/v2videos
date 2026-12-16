@@ -140,7 +140,7 @@ pub fn edge_emu_into(
 /// ⚠️ 四种相位**分开写**、按**行切片**取源：旧版把相位判断放在内层循环里、
 /// 还用一个逐像素算地址的闭包（每像素 1~4 次带边界检查的索引）。
 /// **算法一字未改**（相加、移位、舍入常数全照旧），所以输出逐字节不变。
-#[inline]
+#[inline(always)]
 pub fn put_pixels(
     dst: &mut [u8],
     dstride: usize,
