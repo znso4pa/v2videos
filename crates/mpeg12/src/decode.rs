@@ -1620,12 +1620,18 @@ fn plane_mv(mv_x: i32, mv_y: i32, chroma: bool, chroma_format: u8) -> (i32, i32)
     if !chroma {
         return (mv_x, mv_y);
     }
-    let (hs, vs) = match chroma_format {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
-    (mv_x / hs, mv_y / vs)
+    match chroma_format {
+        1 => (div2_toward_zero(mv_x), div2_toward_zero(mv_y)),
+        2 => (div2_toward_zero(mv_x), mv_y),
+        _ => (mv_x, mv_y),
+    }
+}
+
+/// `v / 2` 向零截断 —— 不能写成 `v >> 1`（负奇数会差一格），也不能让编译器
+/// 生成 `sdiv`（热路径上每块两次，除法单元慢一个量级）。
+#[inline]
+fn div2_toward_zero(v: i32) -> i32 {
+    (v + ((v >> 31) & 1)) >> 1
 }
 
 fn predict_block(
@@ -3837,6 +3843,32 @@ mod layout_tests {
             frame.append_visible(&mut out, cf);
             assert_eq!(out.len(), w * h + 2 * cw * ch);
             assert_eq!(frame.visible_dims(cf), (w, h, cw, ch));
+        }
+    }
+
+    /// 色度矢量缩放必须与 `mv / 2`（向零截断）逐值相同，包括负奇数与极值。
+    #[test]
+    fn div2_toward_zero_matches_division() {
+        for v in [
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN / 2,
+            -1001,
+            -1000,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            1000,
+            1001,
+            i32::MAX / 2,
+            i32::MAX - 1,
+            i32::MAX,
+        ] {
+            assert_eq!(div2_toward_zero(v), v / 2, "v={v}");
         }
     }
 }
