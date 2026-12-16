@@ -1491,9 +1491,20 @@ fn decode_motion(r: &mut BitReader, lut: &VlcLut, fcode: u32, pred: i32) -> Opti
     if code == 0 {
         return Some(pred);
     }
-    let sign = r.u(1).ok()? == 1;
     let shift = fcode.saturating_sub(1);
     let mut val = code;
+    // 符号位 + `shift` 位残差一次窗口读掉（原来要两次 `peek_u` + 两次边界检查）。
+    if shift > 0 && r.bits_left() >= 1 + shift as usize {
+        let w = r.peek_u(1 + shift);
+        r.advance(1 + shift);
+        let sign = (w >> shift) & 1 == 1;
+        val = (((val - 1) << shift) | (w & ((1u32 << shift) - 1)) as i32) + 1;
+        if sign {
+            val = -val;
+        }
+        return Some(sign_extend(val + pred, 5 + shift));
+    }
+    let sign = r.u(1).ok()? == 1;
     if shift > 0 {
         val = (val - 1) << shift;
         val |= r.u(shift).ok()? as i32;
