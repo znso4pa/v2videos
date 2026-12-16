@@ -15,7 +15,8 @@ pub struct Vlc {
     table: Vec<[u32; 2]>,
     /// 正值为 `(符号 << 5) | 码长`，负值取反后是长码的续查节点。
     /// 零表示前缀未定义，逐位解码到原来的错误位置。
-    fast: Vec<i32>,
+    /// 定长数组让按位掩码索引省掉边界检查。
+    fast: Box<[i32; 1 << FAST_BITS]>,
 }
 
 /// 快表的位宽。取 9 与 ffmpeg 的 `*_VLC_BITS` 同档：大多数符号一次命中，
@@ -48,7 +49,7 @@ impl Vlc {
                 }
             }
         }
-        let mut fast = vec![0; 1 << FAST_BITS];
+        let mut fast = Box::new([0i32; 1 << FAST_BITS]);
         for (sym, &[code, len]) in table.iter().enumerate() {
             if len == 0 || len > FAST_BITS {
                 continue;
@@ -90,19 +91,26 @@ impl Vlc {
     /// 从位流里解出一个符号（返回表下标）。
     ///
     /// 先查 `FAST_BITS` 位。长码从快表记录的节点继续，尾部或坏前缀从根开始。
+    #[inline]
     pub fn decode(&self, r: &mut BitReader) -> Result<usize> {
-        let mut node = 0;
         if r.bits_left() >= FAST_BITS as usize {
-            let entry = self.fast[r.peek_u16(FAST_BITS) as usize];
+            let idx = (r.peek_u16(FAST_BITS) as usize) & ((1 << FAST_BITS) - 1);
+            let entry = self.fast[idx];
             if entry > 0 {
-                r.set_pos(r.bit_pos() + (entry as usize & 31));
+                r.advance((entry & 31) as u32);
                 return Ok((entry >> 5) as usize);
             }
             if entry < 0 {
-                r.set_pos(r.bit_pos() + FAST_BITS as usize);
-                node = (-entry) as usize;
+                r.advance(FAST_BITS);
+                return self.decode_slow(r, (-entry) as usize);
             }
         }
+        self.decode_slow(r, 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_slow(&self, r: &mut BitReader, node: usize) -> Result<usize> {
         self.decode_from(node, || r.bit().ok())
             .ok_or(Error::Bad("invalid vlc code"))
     }
