@@ -33,7 +33,7 @@
 //! （`v_edge_pos = mb_height*16`，比真实高度最多多出 15 行），
 //! 所以 `Decoder` 内部存的是宏块对齐、未裁剪的平面；对外吐的 `Frame` 才是裁过的。
 
-use crate::block::{decode_ac, decode_ac_tracked, rl_table_for_standard, AcCtx};
+use crate::block::{decode_ac, decode_ac_tracked, rl_table_for_standard, AcCtx, RlDec};
 use crate::grid::{Grid, MaskedGrid};
 use crate::header::{
     decode012 as v2v_msmpeg4_decode012, parse_frame_header, parse_wmv2_frame, HeaderState,
@@ -49,7 +49,6 @@ use v2v_kernel::bitreader::BitReader;
 use v2v_kernel::error::{Error, Result};
 use v2v_kernel::idct::{idct48_add, idct84_add, idct_add, idct_put};
 use v2v_kernel::mc::{edge_emu_into, mc_mb, mid_pred, put_pixels, Frame, Planes, ZIGZAG};
-use v2v_kernel::rl::RlTable;
 use v2v_kernel::vlc::Vlc;
 
 
@@ -198,8 +197,8 @@ struct DecodeTables {
     v2_dc: [Vlc; 2],
     /// `MV0` / `MV1`。
     mv: [Vlc; 2],
-    /// 六张 RL 表（`for_standard` 的 0..5）。
-    rl: [RlTable; 6],
+    /// 六张 RL 表（`for_standard` 的 0..5），带本地解码快表。
+    rl: [RlDec; 6],
     /// **WMV2 的 P 帧**宏块类型表（按 qscale 与 `cbp_index` 选出来的 0..=2）。
     wmv2_cbp: [Vlc; 3],
     /// **V2 私有的**两张宏块类型表。
@@ -280,12 +279,12 @@ impl DecodeTables {
                 h263_cbpy: vlc_u8(&tables::H263_CBPY),
                 h263_mv: vlc_u8(&tables::H263_MV),
                 rl: [
-                    rl_table_for_standard(0).expect("RL 表 0"),
-                    rl_table_for_standard(1).expect("RL 表 1"),
-                    rl_table_for_standard(2).expect("RL 表 2"),
-                    rl_table_for_standard(3).expect("RL 表 3"),
-                    rl_table_for_standard(4).expect("RL 表 4"),
-                    rl_table_for_standard(5).expect("RL 表 5"),
+                    RlDec::new(rl_table_for_standard(0).expect("RL 表 0")),
+                    RlDec::new(rl_table_for_standard(1).expect("RL 表 1")),
+                    RlDec::new(rl_table_for_standard(2).expect("RL 表 2")),
+                    RlDec::new(rl_table_for_standard(3).expect("RL 表 3")),
+                    RlDec::new(rl_table_for_standard(4).expect("RL 表 4")),
+                    RlDec::new(rl_table_for_standard(5).expect("RL 表 5")),
                 ],
             }
         })

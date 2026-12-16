@@ -73,6 +73,196 @@ pub(crate) fn rl_table_cached(index: usize) -> Result<&'static RlTable> {
     }))
 }
 
+/// 解码用的 RL 表：`RlTable` 加一张本地的 `AC_FAST_BITS` 位快表。
+///
+/// 与 `RlTable` 自带的 9 位快表相比，这里用 10 位（多覆盖一段码长），
+/// 并且配合 [`BitCache`]：整块系数走本地 64 位位缓存，符号与符号位都不再
+/// 每次经过 `BitReader` 的边界检查；只有长码才同步回 `BitReader` 慢路。
+const AC_FAST_BITS: u32 = 12;
+
+pub(crate) struct RlDec {
+    rl: RlTable,
+    fast: Vec<u32>,
+}
+
+impl RlDec {
+    pub(crate) fn new(rl: RlTable) -> Self {
+        let n = rl.len();
+        let mut fast = vec![0u32; 1 << AC_FAST_BITS];
+        for sym in 0..=n {
+            let Some((code, len)) = rl.code_len(sym) else {
+                continue;
+            };
+            if len == 0 || len > AC_FAST_BITS {
+                continue;
+            }
+            let (run_v, level_v) = if sym == n {
+                (66u32, 0u32) // escape
+            } else {
+                let (run, level, last) = rl.symbol(sym);
+                let mut r = run as u32 + 1;
+                if last {
+                    r += 192;
+                }
+                (r, (level as u32) & 0xff)
+            };
+            let entry = len | (run_v << 5) | (level_v << 14);
+            let base = (code << (AC_FAST_BITS - len)) as usize;
+            fast[base..base + (1 << (AC_FAST_BITS - len))].fill(entry);
+        }
+        Self { rl, fast }
+    }
+
+    #[inline(always)]
+    fn fast_symbol(&self, c: &mut BitCache, qmul: i32, qadd: i32) -> Option<(i32, i32)> {
+        if c.bits_left() < AC_FAST_BITS as usize {
+            return None;
+        }
+        c.need(AC_FAST_BITS).ok()?;
+        let e = self.fast[c.peek(AC_FAST_BITS) as usize];
+        if e == 0 {
+            return None;
+        }
+        let len = e & 0x1f;
+        c.consume(len);
+        let run = ((e >> 5) & 0x1ff) as i32;
+        // level 字节为 0 = escape：必须是字面 0，不能乘 qmul 加 qadd。
+        let lv = (((e >> 14) & 0xff) as u8 as i8) as i32;
+        let level = if lv == 0 { 0 } else { lv * qmul + qadd };
+        Some((run, level))
+    }
+
+    #[inline(always)]
+    fn symbol(
+        &self,
+        c: &mut BitCache,
+        r: &mut BitReader,
+        qmul: i32,
+        qadd: i32,
+    ) -> Result<(i32, i32)> {
+        if let Some(v) = self.fast_symbol(c, qmul, qadd) {
+            return Ok(v);
+        }
+        self.slow_symbol(c, r, qmul, qadd)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_symbol(
+        &self,
+        c: &mut BitCache,
+        r: &mut BitReader,
+        qmul: i32,
+        qadd: i32,
+    ) -> Result<(i32, i32)> {
+        r.set_pos(c.pos);
+        let res = self.rl.decode_symbol(r, qmul, qadd);
+        c.reset_from(r);
+        let (run, level, _) = res?;
+        Ok((run, level))
+    }
+}
+
+/// 块内系数解码的本地 64 位位缓存（MSB 优先）。
+struct BitCache<'a> {
+    data: &'a [u8],
+    pos: usize,
+    total: usize,
+    buf: u64,
+    nbits: u32,
+}
+
+impl<'a> BitCache<'a> {
+    #[inline]
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self {
+            data,
+            pos,
+            total: data.len().saturating_mul(8),
+            buf: 0,
+            nbits: 0,
+        }
+    }
+    #[inline]
+    fn reset_from(&mut self, r: &BitReader) {
+        self.pos = r.bit_pos();
+        self.buf = 0;
+        self.nbits = 0;
+    }
+    #[inline]
+    fn bits_left(&self) -> usize {
+        self.total - self.pos
+    }
+    #[inline]
+    fn refill(&mut self) {
+        if self.nbits >= 48 {
+            return;
+        }
+        let start = self.pos + self.nbits as usize;
+        if start >= self.total {
+            return;
+        }
+        let byte = start >> 3;
+        let off = (start & 7) as u32;
+        let w = (match self.data.get(byte..byte + 8) {
+            Some(s) => u64::from_be_bytes(s.try_into().unwrap()),
+            None => {
+                let mut w = 0u64;
+                for i in 0..8usize {
+                    w = (w << 8) | *self.data.get(byte + i).unwrap_or(&0) as u64;
+                }
+                w
+            }
+        }) << off;
+        let avail = (self.total - start).min((64 - off) as usize) as u32;
+        let space = 64 - self.nbits;
+        let take = space.min(avail);
+        if take == 0 {
+            return;
+        }
+        let top = if take == 64 { w } else { w >> (64 - take) };
+        self.buf |= top << (64 - self.nbits - take);
+        self.nbits += take;
+    }
+    #[inline]
+    fn need(&mut self, n: u32) -> Result<()> {
+        if self.nbits < n {
+            self.refill();
+        }
+        if self.nbits < n {
+            return Err(Error::Eof);
+        }
+        Ok(())
+    }
+    #[inline]
+    fn peek(&self, n: u32) -> u32 {
+        (self.buf >> (64 - n)) as u32
+    }
+    #[inline]
+    fn consume(&mut self, n: u32) {
+        self.buf <<= n;
+        self.nbits -= n;
+        self.pos += n as usize;
+    }
+    #[inline]
+    fn bit(&mut self) -> Result<u32> {
+        self.need(1)?;
+        let v = (self.buf >> 63) as u32;
+        self.consume(1);
+        Ok(v)
+    }
+    #[inline]
+    fn u(&mut self, n: u32) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.need(n)?;
+        let v = self.peek(n);
+        self.consume(n);
+        Ok(v)
+    }
+}
+
 /// 从 `i` 开始解一串系数，写入 `block`（已按扫描序展开到自然序由调用方做）。
 ///
 /// `run_diff`：它只加在**第二 escape** 的 run 上。取值**按版本不同**：
@@ -85,7 +275,7 @@ pub(crate) fn rl_table_cached(index: usize) -> Result<&'static RlTable> {
 /// 外加调用方那趟的**两次边界检查**（`scan[i]` 与 `block[..]`）。
 /// 采样里这个函数占整条解码的四成，所以这一趟值得省。
 pub fn decode_ac(
-    rl: &RlTable,
+    rl: &RlDec,
     r: &mut BitReader,
     qmul: i32,
     qadd: i32,
@@ -103,7 +293,7 @@ pub fn decode_ac(
 ///
 /// 帧内块的反量化只处理这份掩码里的项，避免对 63 个恒为零的 AC 位置逐一判非零。
 pub(crate) fn decode_ac_tracked(
-    rl: &RlTable,
+    rl: &RlDec,
     r: &mut BitReader,
     qmul: i32,
     qadd: i32,
@@ -117,8 +307,26 @@ pub(crate) fn decode_ac_tracked(
 }
 
 fn decode_ac_inner<const TRACK: bool>(
-    rl: &RlTable,
+    rl: &RlDec,
     r: &mut BitReader,
+    qmul: i32,
+    qadd: i32,
+    run_diff: i32,
+    start_i: i32,
+    block: &mut [i16; 64],
+    scan: &[u8; 64],
+    ctx: &mut AcCtx,
+) -> Result<u64> {
+    let mut c = BitCache::new(r.data(), r.bit_pos());
+    let out = decode_ac_cached::<TRACK>(rl, r, &mut c, qmul, qadd, run_diff, start_i, block, scan, ctx);
+    r.set_pos(c.pos);
+    out
+}
+
+fn decode_ac_cached<const TRACK: bool>(
+    rl: &RlDec,
+    r: &mut BitReader,
+    c: &mut BitCache,
     qmul: i32,
     qadd: i32,
     run_diff: i32,
@@ -131,42 +339,24 @@ fn decode_ac_inner<const TRACK: bool>(
     let mut mask = 0u64;
 
     loop {
-        let (run, mut level) = match rl.decode_symbol_fast(r, qmul, qadd) {
-            Some(v) => v,
-            None => {
-                let (run, level, _) = rl.decode_symbol(r, qmul, qadd)?;
-                (run, level)
-            }
-        };
+        let (run, mut level) = rl.symbol(c, r, qmul, qadd)?;
         let mut needs_sign = true;
 
         if level == 0 {
             // ---- escape ----
-            if r.bit()? == 1 {
+            if c.bit()? == 1 {
                 // 第一 escape：再解一个 RL 符号，run 照用，level 补上该 (last,run) 的上界
-                let (run2, lvl2) = match rl.decode_symbol_fast(r, qmul, qadd) {
-                    Some(v) => v,
-                    None => {
-                        let (run, level, _) = rl.decode_symbol(r, qmul, qadd)?;
-                        (run, level)
-                    }
-                };
+                let (run2, lvl2) = rl.symbol(c, r, qmul, qadd)?;
                 let base = run2 - if run2 >= 192 { 192 } else { 0 };
                 let li = usize::from(run2 >= 192);
                 i += run2;
-                level = lvl2 + rl.max_level_at(li, ((base - 1) & 63) as usize) * qmul;
-            } else if r.bit()? == 1 {
+                level = lvl2 + rl.rl.max_level_at(li, ((base - 1) & 63) as usize) * qmul;
+            } else if c.bit()? == 1 {
                 // 第二 escape：再解一个 RL 符号，run 再补上该 (last, level) 的上界（+run_diff）
-                let (run2, lvl2) = match rl.decode_symbol_fast(r, qmul, qadd) {
-                    Some(v) => v,
-                    None => {
-                        let (run, level, _) = rl.decode_symbol(r, qmul, qadd)?;
-                        (run, level)
-                    }
-                };
+                let (run2, lvl2) = rl.symbol(c, r, qmul, qadd)?;
                 let li = usize::from(run2 >= 192);
                 let lv = (lvl2 / qmul).clamp(0, 63) as usize;
-                i += run2 + rl.max_run_at(li, lv as i32) + run_diff;
+                i += run2 + rl.rl.max_run_at(li, lv as i32) + run_diff;
                 level = lvl2;
             } else if ctx.version.is_wmv() {
                 // 第三 escape（**WMV1/WMV2 的变长版**）
@@ -175,36 +365,30 @@ fn decode_ac_inner<const TRACK: bool>(
                 // 第三 escape 全部沿用（`esc3_level_length` 在帧头解析的末尾归零）。
                 // 所以这段必须跨块、跨宏块保持状态 —— 当成无状态写会从第二个
                 // 第三 escape 起全体错位。
-                let last = r.bit()? != 0;
+                let last = c.bit()? != 0;
                 if ctx.esc3_level_length == 0 {
                     let ll = if ctx.qscale < 8 {
                         // 码率低时频谱稀疏，长度用 3 位直接给，0 是转义。
-                        let v = r.u(3)?;
+                        let v = c.u(3)?;
                         if v == 0 {
-                            8 + r.u(1)?
+                            8 + c.u(1)?
                         } else {
                             v
                         }
                     } else {
                         // 高 qscale：一元码，读到 1 为止（上限 8）。
-                        //
-                        // ⚠️ **不要再补一次 skip**：ffmpeg 那边用的是 `SHOW_UBITS`
-                        // （**不消费**）来测位，所以它循环之后要显式 `SKIP_BITS(1)`
-                        // 把那个终止的 1 吃掉。这里换成 `r.bit()`（**消费**）之后，
-                        // 那一步就多余了 —— 多读一位会让**整个帧从此错位**，
-                        // 症状是后面所有块莫名其妙地错，离根因很远。
                         let mut v = 2u32;
-                        while v < 8 && r.bit()? == 0 {
+                        while v < 8 && c.bit()? == 0 {
                             v += 1;
                         }
                         v
                     };
                     ctx.esc3_level_length = ll;
-                    ctx.esc3_run_length = r.u(2)? + 3;
+                    ctx.esc3_run_length = c.u(2)? + 3;
                 }
-                let raw_run = r.u(ctx.esc3_run_length)? as i32;
-                let sign = r.bit()? != 0;
-                let mag = r.u(ctx.esc3_level_length)? as i32;
+                let raw_run = c.u(ctx.esc3_run_length)? as i32;
+                let sign = c.bit()? != 0;
+                let mag = c.u(ctx.esc3_level_length)? as i32;
                 let l = if sign { -mag } else { mag };
                 level = if l > 0 {
                     l * qmul + qadd
@@ -218,9 +402,9 @@ fn decode_ac_inner<const TRACK: bool>(
                 needs_sign = false;
             } else {
                 // 第三 escape（**V1/V2/V3 的定长版**）：last(1) + run(6) + level（有符号 8 位）
-                let last = r.bit()? != 0;
-                let raw_run = r.u(6)? as i32;
-                let l = (r.u(8)? as u8) as i8 as i32;
+                let last = c.bit()? != 0;
+                let raw_run = c.u(6)? as i32;
+                let l = (c.u(8)? as u8) as i8 as i32;
                 level = if l > 0 {
                     l * qmul + qadd
                 } else {
@@ -236,7 +420,7 @@ fn decode_ac_inner<const TRACK: bool>(
             i += run;
         }
 
-        if needs_sign && r.bit()? != 0 {
+        if needs_sign && c.bit()? != 0 {
             level = -level;
         }
 
@@ -298,6 +482,10 @@ mod tests {
         RlTable::new(&tables::RL0_VLC, &tables::RL0_RUN, &tables::RL0_LEVEL, 85)
     }
 
+    fn dec0() -> RlDec {
+        RlDec::new(table0())
+    }
+
     #[test]
     fn derived_tables_are_consistent() {
         let t = table0();
@@ -315,7 +503,7 @@ mod tests {
 
     #[test]
     fn decodes_a_normal_sequence() {
-        let t = table0();
+        let d = dec0();
         // 符号 0：level=1, run=0, last=0（表里 {0x1,2}）；符号 85 起是 last=1。
         let mut w = BitWriter::new();
         let (c0, l0) = (tables::RL0_VLC[0][0], tables::RL0_VLC[0][1]);
@@ -331,7 +519,7 @@ mod tests {
 
         let mut r = BitReader::new(&data);
         let mut blk = [0i16; 64];
-        decode_ac(&t, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
         // 系数现在**直接按 `ZIGZAG` 落进 block**，所以查 block 而不是查列表。
         // run 打包为 `table_run + 1`，所以 run=0 的符号落在扫描位 1（0 是直流）。
         assert_eq!(blk[ZIGZAG[1] as usize], 1);
@@ -351,7 +539,7 @@ mod tests {
 
     #[test]
     fn decodes_the_third_escape() {
-        let t = table0();
+        let d = dec0();
         // escape 码 = RL0_VLC 的最后一项（下标 132）。
         let (ce, le) = (
             tables::RL0_VLC[tables::RL0_VLC.len() - 1][0],
@@ -368,7 +556,7 @@ mod tests {
 
         let mut r = BitReader::new(&data);
         let mut blk = [0i16; 64];
-        decode_ac(&t, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
         // i = 0 + run(5) + 1 = 6，last → i += 192 → 198 → >62 → 198-192 = 6
         // 系数现在直接落在 `block` 上：**扫描序 6** 对应块下标 `ZIGZAG[6]`。
         assert_eq!(blk[ZIGZAG[6] as usize], 7);
@@ -377,7 +565,7 @@ mod tests {
 
     #[test]
     fn dequantizes_inter_levels() {
-        let t = table0();
+        let d = dec0();
         let mut w = BitWriter::new();
         let (c0, l0) = (tables::RL0_VLC[0][0], tables::RL0_VLC[0][1]);
         w.put(c0, l0);
@@ -397,12 +585,12 @@ mod tests {
         // 帧内：qmul=1, qadd=0
         let mut r = BitReader::new(&data);
         let mut blk = [0i16; 64];
-        decode_ac(&t, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
         assert_eq!(blk[ZIGZAG[1] as usize], -1);
         // 帧间：qmul=2*qscale(=4), qadd=(qscale-1)|1(=1)
         let mut r = BitReader::new(&data);
         let mut blk = [0i16; 64];
-        decode_ac(&t, &mut r, 4, 1, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 4, 1, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
         assert_eq!(blk[ZIGZAG[1] as usize], -4 - 1); // -1*4 - 1
     }
 
@@ -410,7 +598,7 @@ mod tests {
     fn second_escape_adds_run_diff() {
         // 第二 escape 是帧内/帧间唯一不同的地方：`i += run + max_run[...] + run_diff`，
         // 帧内 run_diff = 0、帧间 = 1。
-        let t = table0();
+        let d = dec0();
         let (ce, le) = (
             tables::RL0_VLC[tables::RL0_VLC.len() - 1][0],
             tables::RL0_VLC[tables::RL0_VLC.len() - 1][1],
@@ -430,10 +618,10 @@ mod tests {
 
         let mut r = BitReader::new(&data);
         let mut blk = [0i16; 64];
-        decode_ac(&t, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 1, 0, 0, 0, &mut blk, &ZIGZAG, &mut AcCtx::default()).unwrap();
         let mut r = BitReader::new(&data);
         let mut blk2 = [0i16; 64];
-        decode_ac(&t, &mut r, 1, 0, 1, 0, &mut blk2, &ZIGZAG, &mut AcCtx::default()).unwrap();
+        decode_ac(&d, &mut r, 1, 0, 1, 0, &mut blk2, &ZIGZAG, &mut AcCtx::default()).unwrap();
 
         // 系数现在直接落在 `block` 上，所以按**扫描序**把非零项读回来比。
         let scan_of = |b: &[i16; 64]| -> Vec<(usize, i16)> {
