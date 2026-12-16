@@ -18,8 +18,10 @@
 /// 生成多项式（不含最高位）。
 const POLY: u32 = 0x04C1_1DB7;
 
-const fn make_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// 8 张表（slicing-by-8）：`T[k][i]` 是把 `T[0][i]` 再过 `k` 个零字节的结果。
+/// 一次处理 8 个字节，查 8 张表做异或 —— 比逐字节串行依赖快数倍。
+const fn make_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = (i as u32) << 24;
@@ -32,20 +34,43 @@ const fn make_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[k - 1][j];
+            tables[k][j] = (prev << 8) ^ tables[0][((prev >> 24) as usize) & 0xff];
+            j += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
-static TABLE: [u32; 256] = make_table();
+static TABLES: [[u32; 256]; 8] = make_tables();
 
 /// 增量计算用：把 `data` 续到已有的 `crc` 后面。
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = crc;
-    for &b in data {
+    let mut chunks = data.chunks_exact(8);
+    for ch in &mut chunks {
+        let x = c ^ u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let y = u32::from_be_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        c = TABLES[7][((x >> 24) as usize) & 0xff]
+            ^ TABLES[6][((x >> 16) as usize) & 0xff]
+            ^ TABLES[5][((x >> 8) as usize) & 0xff]
+            ^ TABLES[4][(x as usize) & 0xff]
+            ^ TABLES[3][((y >> 24) as usize) & 0xff]
+            ^ TABLES[2][((y >> 16) as usize) & 0xff]
+            ^ TABLES[1][((y >> 8) as usize) & 0xff]
+            ^ TABLES[0][(y as usize) & 0xff];
+    }
+    for &b in chunks.remainder() {
         let idx = ((c >> 24) as u8 ^ b) as usize;
-        c = (c << 8) ^ TABLE[idx];
+        c = (c << 8) ^ TABLES[0][idx];
     }
     c
 }
@@ -83,6 +108,15 @@ mod tests {
     #[test]
     fn empty_input_keeps_the_initial_value() {
         assert_eq!(crc32(b""), 0);
+    }
+
+    /// 8 字节主循环（slicing-by-8）与逐字节口径一致：拿一条独立算出来的基准钉住，
+    /// 覆盖 8 的整数倍长度与余数尾巴。
+    #[test]
+    fn slicing_matches_reference_value() {
+        let data: Vec<u8> = (0..256u32).cycle().map(|v| v as u8).take(1000).collect();
+        assert_eq!(crc32(&data[..16]), 0xfc57_dd85);
+        assert_eq!(crc32(&data), 0x59c0_95f4);
     }
 
     /// 增量算和一次算完必须一样 —— 页是分「头 / 段表 / 体」三段拼起来算的，
