@@ -673,17 +673,19 @@ impl WmaDecoder {
             let esize = self.exponents_bsize[ch] as usize;
             let coefs_start = self.params.coefs_start;
             let coefs_end = self.coefs_end[bsize];
-            let out = &mut self.coefs[ch][..self.block_len];
-            out.fill(0.0);
+            let block_len = self.block_len;
+            let exponents = &self.exponents[ch];
+            let coefs1 = &self.coefs1[ch];
+            let noise_table = &self.noise_table[..NOISE_TAB_SIZE];
+            let out = &mut self.coefs[ch][..block_len];
             let mut w = 0usize;
             if self.params.use_noise_coding {
+                let mut noise_index = self.noise_index;
                 let mult1 = mult;
                 // 极低频：噪声
                 for i in 0..coefs_start {
-                    out[w] = self.noise_table[self.noise_index]
-                        * self.exponents[ch][(i << bsize) >> esize]
-                        * mult1;
-                    self.noise_index = (self.noise_index + 1) & (NOISE_TAB_SIZE - 1);
+                    out[w] = noise_table[noise_index] * exponents[(i << bsize) >> esize] * mult1;
+                    noise_index = (noise_index + 1) & (NOISE_TAB_SIZE - 1);
                     w += 1;
                 }
                 let n1 = self.exponent_high_sizes[bsize];
@@ -697,7 +699,7 @@ impl WmaDecoder {
                         if high_band_coded[ch][j] {
                             let mut e2 = 0f32;
                             for i in 0..n {
-                                let v = self.exponents[ch][idx + ((i << bsize) >> esize)];
+                                let v = exponents[idx + ((i << bsize) >> esize)];
                                 e2 += v * v;
                             }
                             exp_power[j] = e2 / n as f32;
@@ -721,18 +723,18 @@ impl WmaDecoder {
                         m1 /= self.max_exponent[ch] * 0.04;
                         m1 *= mdct_norm;
                         for i in 0..n {
-                            let noise = self.noise_table[self.noise_index];
-                            self.noise_index = (self.noise_index + 1) & (NOISE_TAB_SIZE - 1);
-                            out[w] = noise * self.exponents[ch][idx + ((i << bsize) >> esize)] * m1;
+                            let noise = noise_table[noise_index];
+                            noise_index = (noise_index + 1) & (NOISE_TAB_SIZE - 1);
+                            out[w] = noise * exponents[idx + ((i << bsize) >> esize)] * m1;
                             w += 1;
                         }
                         idx += (n << bsize) >> esize;
                     } else {
                         for i in 0..n {
-                            let noise = self.noise_table[self.noise_index];
-                            self.noise_index = (self.noise_index + 1) & (NOISE_TAB_SIZE - 1);
-                            out[w] = (self.coefs1[ch][w] + noise)
-                                * self.exponents[ch][idx + ((i << bsize) >> esize)]
+                            let noise = noise_table[noise_index];
+                            noise_index = (noise_index + 1) & (NOISE_TAB_SIZE - 1);
+                            out[w] = (coefs1[w] + noise)
+                                * exponents[idx + ((i << bsize) >> esize)]
                                 * mult;
                             w += 1;
                         }
@@ -745,20 +747,22 @@ impl WmaDecoder {
                 // ⚠️ ffmpeg 这里是 `exponents[(-(1 << bsize)) >> esize]` —— **负索引**
                 // （指针已经走到 coefs_end 附近，负偏移是回退一格取最后一个指数）。
                 // Rust 里绝不能把负数强转成 usize：那是个天文数字，要么 panic 要么读错。
-                let n = self.block_len - coefs_end;
+                let n = block_len - coefs_end;
                 let base = (coefs_end << bsize) >> esize;
                 let back = ((-(1i64 << bsize)) >> esize) as isize;
                 let idx = (base as isize + back) as usize;
-                let m1 = mult * self.exponents[ch][idx];
+                let m1 = mult * exponents[idx];
                 for _ in 0..n {
-                    out[w] = self.noise_table[self.noise_index] * m1;
-                    self.noise_index = (self.noise_index + 1) & (NOISE_TAB_SIZE - 1);
+                    out[w] = noise_table[noise_index] * m1;
+                    noise_index = (noise_index + 1) & (NOISE_TAB_SIZE - 1);
                     w += 1;
                 }
+                self.noise_index = noise_index;
             } else {
-                let source = &self.coefs1[ch][..nb_coefs[ch]];
+                let source = &coefs1[..nb_coefs[ch]];
+                out[..coefs_start].fill(0.0);
+                out[coefs_start + source.len()..].fill(0.0);
                 let out = &mut out[coefs_start..coefs_start + source.len()];
-                let exponents = &self.exponents[ch];
                 if bsize == esize {
                     for ((dst, &coef), &exp) in out.iter_mut().zip(source).zip(exponents) {
                         *dst = coef * exp * mult;
