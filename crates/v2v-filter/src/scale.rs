@@ -205,10 +205,60 @@ pub(crate) fn scale_plane(
     if sw == dw && sh == dh {
         return src.to_vec();
     }
+    // 恰好 2× 放大的双线性：抽头恒为两组 1/4·3/4 相位（与 Taps::new 算出的权重
+    // 逐位相同），展开成定系数并把中间结果压进 u32，省掉逐列抽头查找。
+    if algo == Algo::Bilinear && dw == sw * 2 && dh == sh * 2 {
+        return scale_plane_bilinear_2x(src, sw, sh);
+    }
     let tx = Taps::new(dw, sw, algo);
     let ty = Taps::new(dh, sh, algo);
     let mid = h_conv(src, sw, sh, &tx);
     v_conv(&mid, dw, sh, &ty)
+}
+
+/// 恰好 2× 放大的双线性（两个方向都是）。与通用路径逐位等价：
+/// `d = 2i` 的权重是 `(1/4, 3/4)`，`d = 2i+1` 是 `(3/4, 1/4)`。
+fn scale_plane_bilinear_2x(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
+    let dw = sw * 2;
+    let dh = sh * 2;
+    let mut mid = vec![0u16; dw * sh];
+    for y in 0..sh {
+        let row = &src[y * sw..(y + 1) * sw];
+        let dst = &mut mid[y * dw..(y + 1) * dw];
+        let (pairs, _) = dst.as_chunks_mut::<2>();
+        let prevs = std::iter::once(row[0]).chain(row[..sw - 1].iter().copied());
+        let nexts = row[1..].iter().copied().chain(std::iter::once(row[sw - 1]));
+        for ((pair, &cur), (prev, next)) in pairs
+            .iter_mut()
+            .zip(row.iter())
+            .zip(prevs.zip(nexts))
+        {
+            pair[0] = u16::from(prev) * 64 + u16::from(cur) * 192;
+            pair[1] = u16::from(cur) * 192 + u16::from(next) * 64;
+        }
+    }
+    let mut out = vec![0u8; dw * dh];
+    for j in 0..sh {
+        let up = if j > 0 { j - 1 } else { 0 };
+        let down = if j + 1 < sh { j + 1 } else { j };
+        let up_row = &mid[up * dw..(up + 1) * dw];
+        let cur_row = &mid[j * dw..(j + 1) * dw];
+        let down_row = &mid[down * dw..(down + 1) * dw];
+        let (even_row, rest) = out[2 * j * dw..].split_at_mut(dw);
+        let odd_row = &mut rest[..dw];
+        for (((eo, oo), &cur), (&u, &d)) in even_row
+            .iter_mut()
+            .zip(odd_row.iter_mut())
+            .zip(cur_row.iter())
+            .zip(up_row.iter().zip(down_row.iter()))
+        {
+            let su = 16384 * u32::from(u) + 49152 * u32::from(cur);
+            let sd = 49152 * u32::from(cur) + 16384 * u32::from(d);
+            *eo = ((su + (1 << 23)) >> 24) as u8;
+            *oo = ((sd + (1 << 23)) >> 24) as u8;
+        }
+    }
+    out
 }
 
 /// 水平卷积 → 1/256 单位的中间平面。
