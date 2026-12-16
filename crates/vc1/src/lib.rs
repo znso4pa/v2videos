@@ -16,6 +16,7 @@
 //! `vc1_mc.c`（运动补偿）、`vc1_pred.c`（MV 预测）、`vc1_loopfilter.c`（环路滤波）、
 //! `vc1dsp.c`（变换与插值核）、`vc1dec.c`（帧级组装）。
 
+mod ac;
 mod bitplane;
 mod decoder;
 mod header;

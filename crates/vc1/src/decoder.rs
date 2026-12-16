@@ -424,6 +424,8 @@ impl Decoder {
                 esc59,
                 vlc_ac1: vlc_ac0,
                 vlc_ac2: vlc_ac0,
+                ac1: crate::ac::ac_table(0),
+                ac2: crate::ac::ac_table(0),
                 vlc_dc_y,
                 vlc_dc_c,
                 vlc_intra: crate::mb::vlc_mb_intra(),
@@ -633,6 +635,8 @@ pub(crate) struct Ctx<'a, 'b> {
     /// 帧级 VLC 表引用（每帧取一次，省掉逐块 OnceLock 查找）。
     pub vlc_ac1: &'static Vlc,
     pub vlc_ac2: &'static Vlc,
+    pub ac1: &'static crate::ac::AcTable,
+    pub ac2: &'static crate::ac::AcTable,
     pub vlc_dc_y: &'static Vlc,
     pub vlc_dc_c: &'static Vlc,
     pub vlc_intra: &'static Vlc,

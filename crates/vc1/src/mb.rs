@@ -257,6 +257,48 @@ fn get_unary(r: &mut BitReader<'_>, stop: u32, len: u32) -> Result<u32> {
     Ok(i)
 }
 
+
+/// 从本地位缓存解一个 AC 系数；escape / 尾部不足 24 位时交回 `BitReader` 慢路径。
+macro_rules! next_ac {
+    ($self:expr, $table:expr, $vlc:expr, $cs:expr, $last_sym:expr, $idx_dec:expr, $last_decode:expr, $esc59:expr, $c:expr) => {{
+        if $c.bits_left() >= 24 {
+            if let Some(v) = crate::ac::decode_cached($table, &mut $c) {
+                v
+            } else {
+                $self.r.set_pos($c.pos());
+                let v = decode_ac_coeff(
+                    &mut $self.r,
+                    $vlc,
+                    $cs,
+                    $last_sym,
+                    $idx_dec,
+                    $last_decode,
+                    &mut $self.esc3_level_length,
+                    &mut $self.esc3_run_length,
+                    $esc59,
+                )?;
+                $c = crate::ac::BitCache::new($self.r.data(), $self.r.bit_pos());
+                v
+            }
+        } else {
+            $self.r.set_pos($c.pos());
+            let v = decode_ac_coeff(
+                &mut $self.r,
+                $vlc,
+                $cs,
+                $last_sym,
+                $idx_dec,
+                $last_decode,
+                &mut $self.esc3_level_length,
+                &mut $self.esc3_run_length,
+                $esc59,
+            )?;
+            $c = crate::ac::BitCache::new($self.r.data(), $self.r.bit_pos());
+            v
+        }
+    }};
+}
+
 impl Ctx<'_, '_> {
     // ================= I 帧 =================
 
@@ -277,6 +319,8 @@ impl Ctx<'_, '_> {
         self.codingset2 = self.coding_set2();
         self.vlc_ac1 = vlc_ac(self.codingset);
         self.vlc_ac2 = vlc_ac(self.codingset2);
+        self.ac1 = crate::ac::ac_table(self.codingset);
+        self.ac2 = crate::ac::ac_table(self.codingset2);
         // I 帧的 DC 定标整帧一样（y 与 c 各查各的表）。
         self.y_dc_scale = tables::DC_SCALE[self.hdr.pq as usize] as i32;
         self.c_dc_scale = c_dc_scale(self.y_dc_scale);
@@ -358,6 +402,8 @@ impl Ctx<'_, '_> {
         self.codingset2 = self.coding_set2();
         self.vlc_ac1 = vlc_ac(self.codingset);
         self.vlc_ac2 = vlc_ac(self.codingset2);
+        self.ac1 = crate::ac::ac_table(self.codingset);
+        self.ac2 = crate::ac::ac_table(self.codingset2);
         self.tt_index = (self.hdr.pq > 4) as usize + (self.hdr.pq > 12) as usize;
 
         for mby in 0..self.mb_height {
@@ -738,6 +784,8 @@ impl Ctx<'_, '_> {
         self.codingset2 = self.coding_set2();
         self.vlc_ac1 = vlc_ac(self.codingset);
         self.vlc_ac2 = vlc_ac(self.codingset2);
+        self.ac1 = crate::ac::ac_table(self.codingset);
+        self.ac2 = crate::ac::ac_table(self.codingset2);
         self.tt_index = (self.hdr.pq > 4) as usize + (self.hdr.pq > 12) as usize;
 
         for mby in 0..self.mb_height {
@@ -1078,19 +1126,13 @@ impl Ctx<'_, '_> {
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
             let esc59 = self.esc59;
+            let table = if n < 4 { self.ac1 } else { self.ac2 };
+            let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
             let mut last = false;
             while !last {
-                let (l, skip, value) = decode_ac_coeff(
-                    &mut self.r,
-                    vlc,
-                    cs,
-                    last_sym,
-                    idx_dec,
-                    last_decode,
-                    &mut self.esc3_level_length,
-                    &mut self.esc3_run_length,
-                    esc59,
-                )?;
+                let (l, skip, value) = next_ac!(
+                    self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                );
                 last = l;
                 i += skip as usize;
                 if i >= 64 {
@@ -1099,6 +1141,7 @@ impl Ctx<'_, '_> {
                 block[(zz[i] as usize) & 63] = value as i16;
                 i += 1;
             }
+            self.r.set_pos(c.pos());
             if ac_pred {
                 // 左：取邻居的 [1..8)；上：取邻居的 [8..16)。
                 let ac = self.ac_plane(n);
@@ -1232,20 +1275,14 @@ impl Ctx<'_, '_> {
             let idx_dec = &tables::AC_INDEX_DECODE[cs];
             let last_decode = tables::AC_LAST_DECODE[cs] as usize;
             let esc59 = self.esc59;
+            let table = if n < 4 { self.ac1 } else { self.ac2 };
+            let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
             let mut i = 1usize;
             let mut last = false;
             while !last {
-                let (l, skip, value) = decode_ac_coeff(
-                    &mut self.r,
-                    vlc,
-                    cs,
-                    last_sym,
-                    idx_dec,
-                    last_decode,
-                    &mut self.esc3_level_length,
-                    &mut self.esc3_run_length,
-                    esc59,
-                )?;
+                let (l, skip, value) = next_ac!(
+                    self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                );
                 last = l;
                 i += skip as usize;
                 if i >= 64 {
@@ -1254,6 +1291,7 @@ impl Ctx<'_, '_> {
                 block[(zz[i] as usize) & 63] = value as i16;
                 i += 1;
             }
+            self.r.set_pos(c.pos());
             if use_pred {
                 let q1s = q1.abs() * 2 + if q1 < 0 { 0 } else { halfpq } - 1;
                 if q1s < 1 {
@@ -1426,20 +1464,14 @@ impl Ctx<'_, '_> {
             t if t == tables::TT_8X8 as u32 => {
                 pat = 0xF;
                 let zz = &self.scans.zz_8x8[0];
+                let table = self.ac2;
+                let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
                 let mut i = 0usize;
                 let mut last = false;
                 while !last {
-                    let (l, skip, value) = decode_ac_coeff(
-                        &mut self.r,
-                        vlc,
-                        cs,
-                        last_sym,
-                        idx_dec,
-                        last_decode,
-                        &mut self.esc3_level_length,
-                        &mut self.esc3_run_length,
-                        esc59,
-                    )?;
+                    let (l, skip, value) = next_ac!(
+                        self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                    );
                     last = l;
                     i += skip as usize;
                     if i >= 64 {
@@ -1454,6 +1486,7 @@ impl Ctx<'_, '_> {
                     }
                     block[idx] = v;
                 }
+                self.r.set_pos(c.pos());
                 let dst = self.plane_mut(plane);
                 if i == 1 {
                     idct::inv_trans_8x8_dc(dst, stride, &block, px, py);
@@ -1469,18 +1502,12 @@ impl Ctx<'_, '_> {
                     let mut last = subblkpat & (1 << (3 - j)) != 0;
                     let mut i = 0usize;
                     let off = (j & 1) * 4 + (j & 2) * 16;
+                    let table = self.ac2;
+                    let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
                     while !last {
-                        let (l, skip, value) = decode_ac_coeff(
-                            &mut self.r,
-                            vlc,
-                            cs,
-                            last_sym,
-                            idx_dec,
-                            last_decode,
-                            &mut self.esc3_level_length,
-                            &mut self.esc3_run_length,
-                            esc59,
-                        )?;
+                        let (l, skip, value) = next_ac!(
+                            self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                        );
                         last = l;
                         i += skip as usize;
                         if i > 15 {
@@ -1495,6 +1522,7 @@ impl Ctx<'_, '_> {
                         }
                         block[idx] = v;
                     }
+                    self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (3 - j)) != 0) {
                         let dst = self.plane_mut(plane);
                         let (ox, oy) = (px + (j & 1) * 4, py + (j & 2) * 2);
@@ -1513,18 +1541,12 @@ impl Ctx<'_, '_> {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
                     let mut i = 0usize;
                     let off = j * 32;
+                    let table = self.ac2;
+                    let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
                     while !last {
-                        let (l, skip, value) = decode_ac_coeff(
-                            &mut self.r,
-                            vlc,
-                            cs,
-                            last_sym,
-                            idx_dec,
-                            last_decode,
-                            &mut self.esc3_level_length,
-                            &mut self.esc3_run_length,
-                            esc59,
-                        )?;
+                        let (l, skip, value) = next_ac!(
+                            self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                        );
                         last = l;
                         i += skip as usize;
                         if i > 31 {
@@ -1539,6 +1561,7 @@ impl Ctx<'_, '_> {
                         }
                         block[idx] = v;
                     }
+                    self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (1 - j)) != 0) {
                         let dst = self.plane_mut(plane);
                         let (ox, oy) = (px, py + j * 4);
@@ -1558,18 +1581,12 @@ impl Ctx<'_, '_> {
                     let mut last = subblkpat & (1 << (1 - j)) != 0;
                     let mut i = 0usize;
                     let off = j * 4;
+                    let table = self.ac2;
+                    let mut c = crate::ac::BitCache::new(self.r.data(), self.r.bit_pos());
                     while !last {
-                        let (l, skip, value) = decode_ac_coeff(
-                            &mut self.r,
-                            vlc,
-                            cs,
-                            last_sym,
-                            idx_dec,
-                            last_decode,
-                            &mut self.esc3_level_length,
-                            &mut self.esc3_run_length,
-                            esc59,
-                        )?;
+                        let (l, skip, value) = next_ac!(
+                            self, table, vlc, cs, last_sym, idx_dec, last_decode, esc59, c
+                        );
                         last = l;
                         i += skip as usize;
                         if i > 31 {
@@ -1584,6 +1601,7 @@ impl Ctx<'_, '_> {
                         }
                         block[idx] = v;
                     }
+                    self.r.set_pos(c.pos());
                     if !(subblkpat & (1 << (1 - j)) != 0) {
                         let dst = self.plane_mut(plane);
                         let (ox, oy) = (px + j * 4, py);
