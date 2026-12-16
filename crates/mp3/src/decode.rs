@@ -85,9 +85,9 @@ impl State {
             .map(|_| Vec::with_capacity(h.samples))
             .collect();
         let mut scales = [[0; 39]; 2];
+        let mut spectrum = [[0.0; 576]; 2];
         for granule in 0..granules {
             let mut info = [Granule::default(); 2];
-            let mut spectrum = [[0.0; 576]; 2];
             for ch in 0..h.channels {
                 let mut g = Granule::read(&mut side, h)?;
                 let end = main.bit_pos() + g.part_bits;
@@ -120,7 +120,6 @@ impl State {
             }
             for ch in 0..h.channels {
                 let g = &info[ch];
-                let lines = g.reorder(h, &spectrum[ch]);
                 let long_subbands = if g.block_type == 2 {
                     if g.mixed {
                         2
@@ -130,7 +129,22 @@ impl State {
                 } else {
                     32
                 };
-                self.synthesis[ch].granule(lines, g.block_type, long_subbands, &mut pcm[ch]);
+                if g.block_type == 2 {
+                    let mut lines = g.reorder(h, &spectrum[ch]);
+                    self.synthesis[ch].granule(
+                        &mut lines,
+                        g.block_type,
+                        long_subbands,
+                        &mut pcm[ch],
+                    );
+                } else {
+                    self.synthesis[ch].granule(
+                        &mut spectrum[ch],
+                        g.block_type,
+                        long_subbands,
+                        &mut pcm[ch],
+                    );
+                }
             }
         }
         Ok(pcm)

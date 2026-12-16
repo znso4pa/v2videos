@@ -74,7 +74,7 @@ impl Synthesis {
 
     pub(crate) fn granule(
         &mut self,
-        mut lines: [f64; 576],
+        lines: &mut [f64; 576],
         block_type: usize,
         long_subbands: usize,
         out: &mut Vec<f32>,
