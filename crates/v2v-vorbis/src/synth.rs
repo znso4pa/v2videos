@@ -180,6 +180,35 @@ impl ChannelSynth {
             out.resize(out_len, 0.0);
         }
 
+        // 等长块且当前窗在整段输出区间上都有非零贡献（普通长短窗的常见情形）：
+        // 直接一趟写出 `pending + block·window`，省掉先把 pending 拷进 out 再读回相加。
+        if np == n
+            && window.left_start == 0
+            && window.right_start.min(n) >= out_len
+            && self.pending.len() >= out_len
+        {
+            let src = &self.pending[..out_len];
+            let cur = &self.block[..out_len];
+            let win = &window.samples[..out_len];
+            for (d, (&p, (&b, &w))) in
+                out.iter_mut().zip(src.iter().zip(cur.iter().zip(win)))
+            {
+                *d = p + b * w;
+            }
+
+            self.pending.clear();
+            self.pending.resize(n - n / 2, 0.0);
+            for (d, (&b, &w)) in self
+                .pending
+                .iter_mut()
+                .zip(self.block[n / 2..].iter().zip(&window.samples[n / 2..]))
+            {
+                *d = b * w;
+            }
+            self.prev_n = n;
+            return;
+        }
+
         // 上一块的右半 = 输出区间的前 `Np/2` 个样本（它自己的坐标里从中心开始）。
         let keep = self.pending.len().min(out_len);
         out[..keep].copy_from_slice(&self.pending[..keep]);
