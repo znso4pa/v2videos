@@ -1014,14 +1014,17 @@ impl Decoder {
                         // ---- 帧内 AC 反量化（`i = 1..=nCoeffs`，不含 DC）----
                         // 位置在 AC 预测**之后**、IDCT **之前**。超出范围的系数本来就是 0，
                         // 而这一步对 0 是恒等，所以直接扫 1..63 等价。
-                        for i in 1..64usize {
-                            let v = block[i] as i32;
-                            if v != 0 {
-                                block[i] = if v < 0 {
-                                    v * qmul - qadd
-                                } else {
-                                    v * qmul + qadd
-                                } as i16;
+                        // 没解 AC 且没做 AC 预测时 block[1..] 恒为 0，整趟跳过。
+                        if coded_flag || ac_pred {
+                            for i in 1..64usize {
+                                let v = block[i] as i32;
+                                if v != 0 {
+                                    block[i] = if v < 0 {
+                                        v * qmul - qadd
+                                    } else {
+                                        v * qmul + qadd
+                                    } as i16;
+                                }
                             }
                         }
                     } else {
