@@ -143,26 +143,68 @@ pub fn rgb24_to_yuv420p(rgb: &[u8], w: u32, h: u32) -> Result<Frame> {
     let (cw, ch) = (chroma_len(w), chroma_len(h));
     let mut u = vec![0u8; cw * ch];
     let mut v = vec![0u8; cw * ch];
+    // 完整 2×2 的块按像素对连续切片 zip（每块 4 个样本），奇数宽高的最后一列 / 行
+    // 单独按实际存在的 1 或 2 个样本算 —— 别用「固定 4 个」去凑（会把边缘色度拉偏）。
+    let full = w / 2;
+    let odd_w = w & 1;
     for cy in 0..ch {
-        for cx in 0..cw {
-            let mut su = 0u32;
-            let mut sv = 0u32;
-            let mut cnt = 0u32;
-            // 奇数宽高时最后一列 / 行只有 1 个或 2 个样本 —— 按实际存在的算，
-            // 别用「固定 4 个」去凑（那会把边缘的色度拉偏）。
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let (x, yy) = (cx * 2 + dx, cy * 2 + dy);
-                    if x < w && yy < h {
-                        let i = yy * w + x;
-                        su += u32::from(u444[i]);
-                        sv += u32::from(v444[i]);
-                        cnt += 1;
-                    }
-                }
+        let y0 = cy * 2;
+        let urow = &mut u[cy * cw..(cy + 1) * cw];
+        let vrow = &mut v[cy * cw..(cy + 1) * cw];
+        if y0 + 1 < h {
+            let tu = &u444[y0 * w..(y0 + 1) * w];
+            let bu = &u444[(y0 + 1) * w..(y0 + 2) * w];
+            let tv = &v444[y0 * w..(y0 + 1) * w];
+            let bv = &v444[(y0 + 1) * w..(y0 + 2) * w];
+            let (tup, _) = tu[..2 * full].as_chunks::<2>();
+            let (bup, _) = bu[..2 * full].as_chunks::<2>();
+            let (tvp, _) = tv[..2 * full].as_chunks::<2>();
+            let (bvp, _) = bv[..2 * full].as_chunks::<2>();
+            for ((((tup, bup), tvp), bvp), (uo, vo)) in tup
+                .iter()
+                .zip(bup.iter())
+                .zip(tvp.iter())
+                .zip(bvp.iter())
+                .zip(urow.iter_mut().zip(vrow.iter_mut()))
+            {
+                let su = u32::from(tup[0])
+                    + u32::from(tup[1])
+                    + u32::from(bup[0])
+                    + u32::from(bup[1]);
+                let sv = u32::from(tvp[0])
+                    + u32::from(tvp[1])
+                    + u32::from(bvp[0])
+                    + u32::from(bvp[1]);
+                *uo = ((su + 2) / 4) as u8;
+                *vo = ((sv + 2) / 4) as u8;
             }
-            u[cy * cw + cx] = ((su + cnt / 2) / cnt) as u8;
-            v[cy * cw + cx] = ((sv + cnt / 2) / cnt) as u8;
+            if odd_w != 0 {
+                let x = w - 1;
+                let su = u32::from(tu[x]) + u32::from(bu[x]);
+                let sv = u32::from(tv[x]) + u32::from(bv[x]);
+                urow[full] = ((su + 1) / 2) as u8;
+                vrow[full] = ((sv + 1) / 2) as u8;
+            }
+        } else {
+            let tu = &u444[y0 * w..(y0 + 1) * w];
+            let tv = &v444[y0 * w..(y0 + 1) * w];
+            let (tup, _) = tu[..2 * full].as_chunks::<2>();
+            let (tvp, _) = tv[..2 * full].as_chunks::<2>();
+            for ((tup, tvp), (uo, vo)) in tup
+                .iter()
+                .zip(tvp.iter())
+                .zip(urow.iter_mut().zip(vrow.iter_mut()))
+            {
+                let su = u32::from(tup[0]) + u32::from(tup[1]);
+                let sv = u32::from(tvp[0]) + u32::from(tvp[1]);
+                *uo = ((su + 1) / 2) as u8;
+                *vo = ((sv + 1) / 2) as u8;
+            }
+            if odd_w != 0 {
+                let x = w - 1;
+                urow[full] = tu[x];
+                vrow[full] = tv[x];
+            }
         }
     }
     Ok(Frame {
