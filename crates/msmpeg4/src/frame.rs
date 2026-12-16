@@ -604,6 +604,13 @@ impl Decoder {
         let do_loop_filter = self.wmv2.is_some_and(|f| f.loop_filter) && wmv2.is_some();
         let skip_grid: &[bool] = wmv2.as_ref().map_or(&[], |w| w.mb_skip.as_slice());
 
+        let ver = self.version;
+        let is_v12 = ver.is_v1_or_v2();
+        let is_wmv = ver.is_wmv();
+        let intra_rd = ver.intra_run_diff();
+        let inter_rd = ver.inter_run_diff();
+        let is_wmv2_frame = wmv2.is_some();
+
         for mby in 0..mb_h {
             let first_slice_line = mby % slice_height == 0;
             for mbx in 0..mb_w {
@@ -654,12 +661,11 @@ impl Decoder {
                         }
                         continue;
                     }
-                    let is_v12 = self.version.is_v1_or_v2();
                     let code = if is_v12 {
                         // V1/V2 的宏块类型是**另一套表**：V2 用私有的 8 项 `v2_mb_type`，
                         // V1 用 H.263 的 `inter_mcbpc`。位布局也不同 ——
                         // **bit2 = 帧内标志、低 2 位 = cbpc**（V3 是 bit6 + 低 6 位）。
-                        if self.version == Version::V2 {
+                        if ver == Version::V2 {
                             t.v2_mb_type.decode(&mut r)? as u32
                         } else {
                             t.h263_inter_mcbpc.decode(&mut r)? as u32
@@ -692,13 +698,13 @@ impl Decoder {
                         // - WMV1：先读逐宏块 RL 表下标，再做运动预测；
                         // - WMV2：先做运动预测（它可能多读一位 `type`），再读 RL 下标与 ABT 开关。
                         // - V1/V2：先 cbpy 拼 `cbp`（**再按版本异或**），然后才是运动。
-                        if self.version.is_v1_or_v2() {
+                        if is_v12 {
                             let cbpy = t.h263_cbpy.decode(&mut r)? as u32;
                             cbp |= cbpy << 2;
                             // 异或的意义：V1/V2 里 chroma 的 cbpc 是「反着写的」。
                             // **V1 无条件异或**，V2 只在色度两位不全（`(cbp & 3) != 3`）时异或。
                             // ⚠️ 异或的是 `0x3C` —— 也就是 **luma 那四位**，不是 chroma。
-                            if self.version == Version::V1 || (cbp & 3) != 3 {
+                            if ver == Version::V1 || (cbp & 3) != 3 {
                                 cbp ^= 0x3C;
                             }
                             let pred = pred_motion(&mv_grid, mbx, mby, first_slice_line);
@@ -745,15 +751,15 @@ impl Decoder {
                             let pred = pred_motion(&mv_grid, mbx, mby, first_slice_line);
                             mv = decode_motion(&mut r, &mv_vlc, mv_x, mv_y, pred)?;
                         }
-                    } else if self.version.is_v1_or_v2() {
+                    } else if is_v12 {
                         // P 帧里的**帧内宏块**：`ac_pred` 只有 V2 读一位，V1 **不读**
                         // （上游 `s->ac_pred = 0`）；然后 cbpy 补 luma 四位。
-                        ac_pred = self.version == Version::V2 && r.bit()? != 0;
+                        ac_pred = ver == Version::V2 && r.bit()? != 0;
                         let cbpy = t.h263_cbpy.decode(&mut r)? as u32;
                         cbp |= cbpy << 2;
                         // V1 在 **P 帧里的帧内宏块**也要异或 luma 四位（与帧间同一条规则；
                         // 纯 I 帧不异或 —— 判据是 `pict_type`，不是 `mb_intra`）。
-                        if self.version == Version::V1 {
+                        if ver == Version::V1 {
                             cbp ^= 0x3C;
                         }
                     } else {
@@ -776,19 +782,19 @@ impl Decoder {
                             rl_inter_i = 3 + t;
                         }
                     }
-                } else if self.version.is_v1_or_v2() {
+                } else if is_v12 {
                     // ---- MB 类型（帧内，V1/V2）----
                     // 只给 **cbpc**（chroma 两位），**没有编码块图预测** ——
                     // 那张 `coded` 网格是 V3 才有的（V1/V2 的 luma 四位由 cbpy 明文给出）。
                     mb_intra = true;
                     self.stats.mb_intra += 1;
-                    cbp = if self.version == Version::V2 {
+                    cbp = if ver == Version::V2 {
                         t.v2_intra_cbpc.decode(&mut r)? as u32
                     } else {
                         t.h263_intra_mcbpc.decode(&mut r)? as u32
                     };
                     // `ac_pred` 只有 V2 读；V1 恒 0。
-                    ac_pred = self.version == Version::V2 && r.bit()? != 0;
+                    ac_pred = ver == Version::V2 && r.bit()? != 0;
                     let cbpy = t.h263_cbpy.decode(&mut r)? as u32;
                     cbp |= cbpy << 2;
                 } else {
@@ -915,7 +921,7 @@ impl Decoder {
                         // **符号值以 256 为中心**，没有 `DC_MAX` 转义、也没有额外的符号位
                         // （符号已经在码字里）。拿 V3 的表来解会「不报错但整帧偏亮」——
                         // 因为第一个帧内块的位游标就已经错位了，后面全靠运气。
-                        let mut level = if self.version.is_v1_or_v2() {
+                        let mut level = if is_v12 {
                             let v = t.v2_dc[usize::from(!luma)].decode(&mut r)? as i32;
                             v - 256
                         } else {
@@ -943,14 +949,14 @@ impl Decoder {
                         // ⚠️ 版本门：只有 `version < WMV1`（V1/V2/V3）才在片首行清 b/c。
                         // WMV1/WMV2 不清 —— 它们用上一行的 DC，这是 ffmpeg 里那处
                         // `s->msmpeg4_version < MSMP4_WMV1` 条件。
-                        if first_slice_line && (n & 2) == 0 && !self.version.is_wmv() {
+                        if first_slice_line && (n & 2) == 0 && !is_wmv {
                             b = 1024;
                             c = 1024;
                         }
                         a = dc_unscale(a, scale);
                         b = dc_unscale(b, scale);
                         c = dc_unscale(c, scale);
-                        let (pred, dir) = dc_predict(a, b, c, self.version);
+                        let (pred, dir) = dc_predict(a, b, c, ver);
                         level += pred;
                         dc_grid.data[xy] = (level * scale) as i16;
 
@@ -968,7 +974,7 @@ impl Decoder {
                             // `ff_wmv1_scantable[0..3]`，**不是** MPEG-4/H.263 那套。
                             // 换错的表现很阴：符号个数、位流位置、结构全对，
                             // 只有**系数落错位置** —— 于是「没有漂移却值不对」。
-                            let scan: &[u8; 64] = if self.version.is_wmv() {
+                            let scan: &[u8; 64] = if is_wmv {
                                 // [0] 帧间 / [1] 帧内默认 / [2] ac_pred 水平 / [3] ac_pred 垂直
                                 if ac_pred {
                                     if dir == 0 {
@@ -997,7 +1003,7 @@ impl Decoder {
                                 // WMV1/WMV2 是 1、V1/V2/V3 是 0。它只影响**第二 escape**，
                                 // 所以底本里没有第二 escape 的帧（比如干净的 I 帧）
                                 // 会「看着全对」，错误只在有第二 escape 的帧上冒出来。
-                                self.version.intra_run_diff(),
+                                intra_rd,
                                 0,
                                 &mut block,
                                 scan,
@@ -1058,7 +1064,7 @@ impl Decoder {
                         }
                     } else {
                         // ---- 帧间块：DC 只是普通系数，没有预测、没有 ac_pred ----
-                        if wmv2.is_some() {
+                        if is_wmv2_frame {
                             // ABT：先定本块的变换类型（`per_block_abt` 时逐块读），
                             // 再按 `sub_cbp` 决定两个半块各解不解。
                             if wmv2_abt_cap && per_block_abt {
@@ -1081,7 +1087,7 @@ impl Decoder {
                                         &mut r,
                                         qmul,
                                         qadd,
-                                        self.version.inter_run_diff(),
+                                        inter_rd,
                                         -1,
                                         &mut block,
                                         scan,
@@ -1093,7 +1099,7 @@ impl Decoder {
                                         &mut r,
                                         qmul,
                                         qadd,
-                                        self.version.inter_run_diff(),
+                                        inter_rd,
                                         -1,
                                         abt2,
                                         scan,
@@ -1106,7 +1112,7 @@ impl Decoder {
                                     &mut r,
                                     qmul,
                                     qadd,
-                                    self.version.inter_run_diff(),
+                                    inter_rd,
                                     -1,
                                     &mut block,
                                     scan,
@@ -1115,12 +1121,12 @@ impl Decoder {
                             }
                         } else {
                             let scan: &[u8; 64] =
-                                if self.version.is_wmv() { &tables::SCAN[0] } else { &ZIGZAG };
+                                if is_wmv { &tables::SCAN[0] } else { &ZIGZAG };
                             decode_ac(&rl_tables[rl_inter_i], 
                                 &mut r,
                                 qmul,
                                 qadd,
-                                self.version.inter_run_diff(),
+                                inter_rd,
                                 -1,
                                 &mut block,
                                 scan,
@@ -1156,19 +1162,19 @@ impl Decoder {
                     match (mb_intra, block_abt) {
                         (true, _) => {
                             if !ac_pred && ac_mask == 0 {
-                                if wmv2.is_some() {
+                                if is_wmv2_frame {
                                     wmv2_idct_dc_only_put(block[0], &mut plane[at..], stride);
                                 } else {
                                     idct_dc_only_put(block[0], &mut plane[at..], stride);
                                 }
-                            } else if wmv2.is_some() {
+                            } else if is_wmv2_frame {
                                 wmv2_idct_put(&mut block, &mut plane[at..], stride);
                             } else {
                                 idct_put(&mut block, &mut plane[at..], stride);
                             }
                         }
                         (false, 0) => {
-                            if wmv2.is_some() {
+                            if is_wmv2_frame {
                                 wmv2_idct_add(&mut block, &mut plane[at..], stride);
                             } else {
                                 idct_add(&mut block, &mut plane[at..], stride);
