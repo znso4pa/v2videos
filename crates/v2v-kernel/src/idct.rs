@@ -94,7 +94,7 @@ fn clip(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// 完整的 8×8 反变换：先逐行、再逐列，返回**每列 8 个未 clip 的输出**。
+/// 完整的 8×8 反变换：先逐行、再逐列，返回**行优先**的 8×8 输出。
 ///
 /// `put` 与 `add` 的唯一差别就在最后一步怎么用这些值 —— 前面（含列方向的 bias
 /// `(1 << (COL_SHIFT-1))/W4` = 32）完全一样，所以两趟共用这一个函数。
@@ -105,48 +105,84 @@ fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
         idct_row(row);
     }
 
+    // 行变换之后很多整行是零（稀疏的 DQT/DCT 块）。全部列共享这 8 个「这行是否有
+    // 非零」的判据：为零的行在下面的线性组合里加/减的全是 0（模 2^32 恒等，
+    // 与逐项算再相加**逐位相同**），直接跳过能省下这一行的乘法。
+    let mut nz = [false; 8];
+    let mut any = false;
+    for j in 0..8 {
+        let row = &block[j * 8..j * 8 + 8];
+        let n = row.iter().any(|&v| v != 0);
+        nz[j] = n;
+        any |= n;
+    }
+    if !any {
+        return [[0; 8]; 8];
+    }
+
     // 列：**4 列一批**（通道 = 列）。每个「系数 j 在 4 列上的值」正好是
     // `block[j*8 + off .. +4]` 这 4 个连续 i16 —— 一次向量加载就够，
     // 不用先把块拷成通道数组（上一版就是被那次拷贝吃掉了收益）。
-    let mut cols = [[0i32; 8]; 8];
+    let mut rows = [[0i32; 8]; 8];
+    let bias = ((1 << (COL_SHIFT - 1)) / W4) as i32;
+    let bias_term = W4.wrapping_mul(bias as u32);
     for half in 0..2 {
         let off = half * 4;
         // 8 个通道向量（term(j, w) = w * 该系数在 4 列上的值）
         let t = |j: usize, w: u32| -> [u32; 4] {
             std::array::from_fn(|l| mul(w, block[j * 8 + off + l]))
         };
-        let bias = ((1 << (COL_SHIFT - 1)) / W4) as i32;
-        let init: [u32; 4] =
-            std::array::from_fn(|l| W4.wrapping_mul((block[off + l] as i32 + bias) as u32));
+        let zero = [0u32; 4];
+        let init: [u32; 4] = if nz[0] {
+            std::array::from_fn(|l| W4.wrapping_mul((block[off + l] as i32 + bias) as u32))
+        } else {
+            [bias_term; 4]
+        };
         let (mut a0, mut a1, mut a2, mut a3) = (init, init, init, init);
-        let (t2a, t2b) = (t(2, W2), t(2, W6));
-        a0 = add(a0, t2a);
-        a1 = add(a1, t2b);
-        a2 = sub(a2, t2b);
-        a3 = sub(a3, t2a);
-        let (mut b0, mut b1, mut b2, mut b3) = (t(1, W1), t(1, W3), t(1, W5), t(1, W7));
-        b0 = add(b0, t(3, W3));
-        b1 = sub(b1, t(3, W7));
-        b2 = sub(b2, t(3, W1));
-        b3 = sub(b3, t(3, W5));
-        let t4 = t(4, W4);
-        a0 = add(a0, t4);
-        a1 = sub(a1, t4);
-        a2 = sub(a2, t4);
-        a3 = add(a3, t4);
-        b0 = add(b0, t(5, W5));
-        b1 = sub(b1, t(5, W1));
-        b2 = add(b2, t(5, W7));
-        b3 = add(b3, t(5, W3));
-        let t6 = t(6, W6);
-        a0 = add(a0, t6);
-        a1 = sub(a1, t(6, W2));
-        a2 = add(a2, t(6, W2));
-        a3 = sub(a3, t6);
-        b0 = add(b0, t(7, W7));
-        b1 = sub(b1, t(7, W5));
-        b2 = add(b2, t(7, W3));
-        b3 = sub(b3, t(7, W1));
+        if nz[2] {
+            let (t2a, t2b) = (t(2, W2), t(2, W6));
+            a0 = add(a0, t2a);
+            a1 = add(a1, t2b);
+            a2 = sub(a2, t2b);
+            a3 = sub(a3, t2a);
+        }
+        let (mut b0, mut b1, mut b2, mut b3) = if nz[1] {
+            (t(1, W1), t(1, W3), t(1, W5), t(1, W7))
+        } else {
+            (zero, zero, zero, zero)
+        };
+        if nz[3] {
+            b0 = add(b0, t(3, W3));
+            b1 = sub(b1, t(3, W7));
+            b2 = sub(b2, t(3, W1));
+            b3 = sub(b3, t(3, W5));
+        }
+        if nz[4] {
+            let t4 = t(4, W4);
+            a0 = add(a0, t4);
+            a1 = sub(a1, t4);
+            a2 = sub(a2, t4);
+            a3 = add(a3, t4);
+        }
+        if nz[5] {
+            b0 = add(b0, t(5, W5));
+            b1 = sub(b1, t(5, W1));
+            b2 = add(b2, t(5, W7));
+            b3 = add(b3, t(5, W3));
+        }
+        if nz[6] {
+            let t6 = t(6, W6);
+            a0 = add(a0, t6);
+            a1 = sub(a1, t(6, W2));
+            a2 = add(a2, t(6, W2));
+            a3 = sub(a3, t6);
+        }
+        if nz[7] {
+            b0 = add(b0, t(7, W7));
+            b1 = sub(b1, t(7, W5));
+            b2 = add(b2, t(7, W3));
+            b3 = sub(b3, t(7, W1));
+        }
         let sum = [
             add(a0, b0),
             add(a1, b1),
@@ -159,11 +195,11 @@ fn idct_pass(block: &mut [i16; 64]) -> [[i32; 8]; 8] {
         ];
         for j in 0..8 {
             for l in 0..4 {
-                cols[off + l][j] = sum[j][l] as i32 >> COL_SHIFT;
+                rows[j][off + l] = sum[j][l] as i32 >> COL_SHIFT;
             }
         }
     }
-    cols
+    rows
 }
 
 /// 8 点 IDCT 的**列变换** —— 输入一列的 8 个系数，输出 8 个值。
@@ -233,11 +269,11 @@ fn idct_col8(c: &[i16; 8]) -> [i32; 8] {
 ///
 /// `block` 是**反量化后**的系数（扫描序已还原到自然序）。
 pub fn idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
-    let cols = idct_pass(block);
-    // 行外层 + 行切片，理由同 `idct_add`。
-    for (y, row) in dest.chunks_mut(stride).take(8).enumerate() {
-        for (x, px) in row[..8].iter_mut().enumerate() {
-            *px = clip(cols[x][y]);
+    let rows = idct_pass(block);
+    for (row, vals) in dest.chunks_mut(stride).take(8).zip(rows.iter()) {
+        let d: &mut [u8; 8] = (&mut row[..8]).try_into().unwrap();
+        for x in 0..8 {
+            d[x] = clip(vals[x]);
         }
     }
 }
@@ -246,13 +282,11 @@ pub fn idct_put(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
 ///
 /// 即 `dest = clip(dest + (x >> COL_SHIFT))`。
 pub fn idct_add(block: &mut [i16; 64], dest: &mut [u8], stride: usize) {
-    let cols = idct_pass(block);
-    // ⚠️ **行外层 + 行切片**：`dest[y * stride + x]` 用计算下标写，每个像素
-    // 都要过一次边界检查，而且 8 个像素跨 8 行（`stride` 是 320/368 这种）。
-    // 换成行切片之后检查提到循环外，写是连续的 —— 值一个不差。
-    for (y, row) in dest.chunks_mut(stride).take(8).enumerate() {
-        for (x, px) in row[..8].iter_mut().enumerate() {
-            *px = (*px as i32 + cols[x][y]).clamp(0, 255) as u8;
+    let rows = idct_pass(block);
+    for (row, vals) in dest.chunks_mut(stride).take(8).zip(rows.iter()) {
+        let d: &mut [u8; 8] = (&mut row[..8]).try_into().unwrap();
+        for x in 0..8 {
+            d[x] = (d[x] as i32 + vals[x]).clamp(0, 255) as u8;
         }
     }
 }
