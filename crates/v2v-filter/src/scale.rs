@@ -215,13 +215,34 @@ pub(crate) fn scale_plane(
 fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
     let dw = t.first.len();
     let mut out = vec![0u16; dw * sh];
+    // 把每行左右按边缘复制多垫几列：抽头索引就不用逐次 clamp，且每列的权重与
+    // 像素都能按连续切片 zip（让内层点积可向量化）。
+    let pad_l = t
+        .first
+        .iter()
+        .map(|&f| (-f).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let pad_r = t
+        .first
+        .iter()
+        .enumerate()
+        .map(|(d, &f)| (f + t.w[d].len() as isize - sw as isize).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let mut padded = vec![0u8; pad_l + sw + pad_r];
     for y in 0..sh {
         let row = &src[y * sw..y * sw + sw];
+        padded[..pad_l].fill(row[0]);
+        padded[pad_l..pad_l + sw].copy_from_slice(row);
+        padded[pad_l + sw..].fill(row[sw - 1]);
         let dst = &mut out[y * dw..y * dw + dw];
         for (d, o) in dst.iter_mut().enumerate() {
+            let start = (t.first[d] + pad_l as isize) as usize;
+            let taps = &padded[start..start + t.w[d].len()];
             let mut sum = 0i64;
-            for (k, &wk) in t.w[d].iter().enumerate() {
-                sum += i64::from(row[at(t.first[d] + k as isize, sw)]) * i64::from(wk);
+            for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
+                sum += i64::from(px) * i64::from(wk);
             }
             // 权重 16 位 → 结果是 1/65536 像素；右移 8 得中间平面的 1/256 单位。
             // 负权重会让中间值越界（振铃），必须 clamp。
@@ -235,13 +256,19 @@ fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
 fn v_conv(mid: &[u16], dw: usize, sh: usize, t: &Taps) -> Vec<u8> {
     let dh = t.first.len();
     let mut out = vec![0u8; dw * dh];
+    // 抽头在外、像素在内：每行连续读 / 累加（旧写法按像素遍历抽头，每步跨一行）。
+    let mut acc = vec![0i64; dw];
     for (d, dst) in out.chunks_mut(dw).enumerate() {
-        for (x, o) in dst.iter_mut().enumerate() {
-            let mut sum = 0i64;
-            for (k, &wk) in t.w[d].iter().enumerate() {
-                let row = at(t.first[d] + k as isize, sh) * dw;
-                sum += i64::from(mid[row + x]) * i64::from(wk);
+        acc.fill(0);
+        for (k, &wk) in t.w[d].iter().enumerate() {
+            let row = at(t.first[d] + k as isize, sh) * dw;
+            let src = &mid[row..row + dw];
+            let wk = i64::from(wk);
+            for (a, &v) in acc.iter_mut().zip(src.iter()) {
+                *a += i64::from(v) * wk;
             }
+        }
+        for (o, &sum) in dst.iter_mut().zip(acc.iter()) {
             // 中间平面是 1/256 单位、权重 16 位 → 合计 2²⁴，右移 24 回到 8 位。
             *o = ((sum + (1 << 23)) >> 24).clamp(0, 255) as u8;
         }
