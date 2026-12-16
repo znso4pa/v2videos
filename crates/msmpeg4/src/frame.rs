@@ -634,14 +634,7 @@ impl Decoder {
                     if skip {
                         let g = mv_grid.idx(mbx, mby);
                         mv_grid.data[g] = (0, 0);
-                        let _ = mc_mb(
-                            &mut out,
-                            self.prev.as_ref().unwrap(),
-                            mbx,
-                            mby,
-                            (0, 0),
-                            no_rounding,
-                        );
+                        mc_copy_zero(&mut out, self.prev.as_ref().unwrap(), mbx, mby);
                         self.stats.mb_skip += 1;
                         self.stats.mv_zero += 1;
                         // ⚠️ **skip 的宏块也要走环路滤波**（ffmpeg 是在 `ff_mpv_reconstruct_mb`
@@ -841,6 +834,12 @@ impl Decoder {
                 if !mb_intra {
                     let g = mv_grid.idx(mbx, mby);
                     mv_grid.data[g] = mv;
+                    // MV = (0,0) 且是整像素、宏块坐标恒在参考帧内（不需要边缘复制）：
+                    // 直接把参考块拷过来，省掉 MC 参数计算与逐行 `put_pixels` 的分派。
+                    if mv == (0, 0) {
+                        mc_copy_zero(&mut out, self.prev.as_ref().unwrap(), mbx, mby);
+                        self.stats.mv_zero += 1;
+                    } else {
                     // ⚠️ mspel 一开，**整套**半像素换掉（四抽头 + 逐宏块 `hshift`），
                     // 连边缘复制的判据都换 —— 见 `mc_mb_mspel`。
                     let (dxy, emu) = if wmv2_mspel {
@@ -874,6 +873,7 @@ impl Decoder {
                     }
                     if emu {
                         self.stats.mc_edge_emu += 1;
+                    }
                     }
                 }
 
@@ -1318,6 +1318,32 @@ pub fn decode_i_frame(data: &[u8], width: u32, height: u32) -> Result<Frame> {
         return Err(Error::Unsupported("decode_i_frame 只支持 I 帧".into()));
     }
     Decoder::new().decode(data, width, height)
+}
+
+/// MV == (0,0) 的整像素宏块运动补偿：参考块与目标块位置完全相同，直接按行拷贝。
+///
+/// 宏块坐标在参考帧的宏块对齐平面内恒合法（`mbx < mb_w`、`mby < mb_h`），
+/// 所以不触发边缘复制，半像素相位恒 0 —— 与 `mc_mb` 的输出逐字节相同。
+#[inline]
+fn mc_copy_zero(dest: &mut Planes, refp: &Planes, mbx: usize, mby: usize) {
+    let pw = dest.pw;
+    let y0 = mby * 16;
+    let x0 = mbx * 16;
+    for y in 0..16 {
+        let off = (y0 + y) * pw + x0;
+        let s: [u8; 16] = refp.y[off..off + 16].try_into().unwrap();
+        dest.y[off..off + 16].copy_from_slice(&s);
+    }
+    let cw = pw / 2;
+    let cy = mby * 8;
+    let cx = mbx * 8;
+    for y in 0..8 {
+        let off = (cy + y) * cw + cx;
+        let su: [u8; 8] = refp.u[off..off + 8].try_into().unwrap();
+        let sv: [u8; 8] = refp.v[off..off + 8].try_into().unwrap();
+        dest.u[off..off + 8].copy_from_slice(&su);
+        dest.v[off..off + 8].copy_from_slice(&sv);
+    }
 }
 
 /// 运动矢量预测（`ff_h263_pred_motion(s, 0, 0, ...)`，`block = 0`）。
@@ -2107,6 +2133,33 @@ mod tests {
             idct_add(&mut block, &mut want, 8);
             idct_dc_only_add(dc, &mut got, 8);
             assert_eq!(got, want, "dc={dc}");
+        }
+    }
+
+    #[test]
+    fn copy_zero_mv_matches_mc_mb() {
+        let (pw, ph) = (48usize, 48usize);
+        let mut refp = Planes::new(pw, ph);
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as u8
+        };
+        for plane in [&mut refp.y, &mut refp.u, &mut refp.v] {
+            for v in plane.iter_mut() {
+                *v = next();
+            }
+        }
+        for mbx in 0..3usize {
+            for mby in 0..3usize {
+                let mut want = Planes::new(pw, ph);
+                let mut got = Planes::new(pw, ph);
+                mc_mb(&mut want, &refp, mbx, mby, (0, 0), false);
+                mc_copy_zero(&mut got, &refp, mbx, mby);
+                assert_eq!(got.y, want.y, "mb({mbx},{mby}) Y");
+                assert_eq!(got.u, want.u, "mb({mbx},{mby}) U");
+                assert_eq!(got.v, want.v, "mb({mbx},{mby}) V");
+            }
         }
     }
 
