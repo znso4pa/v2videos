@@ -34,7 +34,7 @@
 //! 所以 `Decoder` 内部存的是宏块对齐、未裁剪的平面；对外吐的 `Frame` 才是裁过的。
 
 use crate::block::{decode_ac, decode_ac_tracked, rl_table_for_standard, AcCtx};
-use crate::grid::Grid;
+use crate::grid::{Grid, MaskedGrid};
 use crate::header::{
     decode012 as v2v_msmpeg4_decode012, parse_frame_header, parse_wmv2_frame, HeaderState,
     PictureType, Wmv2Flags, Wmv2Frame,
@@ -145,9 +145,9 @@ pub struct Decoder {
     dc_luma: Grid<i16>,
     dc_cb: Grid<i16>,
     dc_cr: Grid<i16>,
-    ac_luma: Grid<AcVal>,
-    ac_cb: Grid<AcVal>,
-    ac_cr: Grid<AcVal>,
+    ac_luma: MaskedGrid<AcVal>,
+    ac_cb: MaskedGrid<AcVal>,
+    ac_cr: MaskedGrid<AcVal>,
     coded: Grid<u8>,
     mv_grid: Grid<(i32, i32)>,
     /// `no_rounding`：半像素 MC 用不用带舍入的平均。
@@ -311,9 +311,9 @@ impl Decoder {
             dc_luma: Grid::default(),
             dc_cb: Grid::default(),
             dc_cr: Grid::default(),
-            ac_luma: Grid::default(),
-            ac_cb: Grid::default(),
-            ac_cr: Grid::default(),
+            ac_luma: MaskedGrid::default(),
+            ac_cb: MaskedGrid::default(),
+            ac_cr: MaskedGrid::default(),
             coded: Grid::default(),
             mv_grid: Grid::default(),
             no_rounding: false,
@@ -572,12 +572,12 @@ impl Decoder {
         dc_cb.reset(mb_w, mb_h, 1024);
         let mut dc_cr: Grid<i16> = std::mem::take(&mut self.dc_cr);
         dc_cr.reset(mb_w, mb_h, 1024);
-        let mut ac_luma: Grid<AcVal> = std::mem::take(&mut self.ac_luma);
-        ac_luma.reset(2 * mb_w, 2 * mb_h, AcVal::default());
-        let mut ac_cb: Grid<AcVal> = std::mem::take(&mut self.ac_cb);
-        ac_cb.reset(mb_w, mb_h, AcVal::default());
-        let mut ac_cr: Grid<AcVal> = std::mem::take(&mut self.ac_cr);
-        ac_cr.reset(mb_w, mb_h, AcVal::default());
+        let mut ac_luma: MaskedGrid<AcVal> = std::mem::take(&mut self.ac_luma);
+        ac_luma.reset(2 * mb_w, 2 * mb_h);
+        let mut ac_cb: MaskedGrid<AcVal> = std::mem::take(&mut self.ac_cb);
+        ac_cb.reset(mb_w, mb_h);
+        let mut ac_cr: MaskedGrid<AcVal> = std::mem::take(&mut self.ac_cr);
+        ac_cr.reset(mb_w, mb_h);
         let mut coded: Grid<u8> = std::mem::take(&mut self.coded);
         coded.reset(2 * mb_w, 2 * mb_h, 0);
         // MV 预测网格：每个宏块一格，边框 0。邻居是 **A=左、B=上、C=右上** ——
@@ -1014,15 +1014,14 @@ impl Decoder {
                         // ---- AC 预测 ----
                         if ac_pred {
                             let nb_xy = if dir == 0 { xy - 1 } else { xy - ac_grid.w };
-                            let neighbor = ac_grid.data[nb_xy];
-                            let mut ac = [0i16; 16];
-                            ac_predict(&mut block, &mut ac, &neighbor, dir, true);
-                            ac_grid.data[xy] = ac;
+                            let neighbor = ac_grid.get_or_default(nb_xy);
+                            let ac = ac_grid.slot_mut(xy);
+                            ac_predict(&mut block, ac, &neighbor, dir, true);
                         } else {
                             // 不预测时也只需把本块首行/首列存进网格给右边/下面用；
-                            // 直接把当前格写满（0 与 8 两格保持网格重置后的 0），
-                            // 省掉读邻居与一次 32 字节中转拷贝。
-                            let ac = &mut ac_grid.data[xy];
+                            // 直接把当前格写满（0 与 8 两格不用），省掉读邻居与一次
+                            // 32 字节中转拷贝。
+                            let ac = ac_grid.slot_mut(xy);
                             for i in 1..8 {
                                 ac[i] = block[i * 8];
                             }

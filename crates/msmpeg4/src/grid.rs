@@ -45,3 +45,51 @@ impl<T: Copy + Default> Grid<T> {
         (gy + 1) * self.w + (gx + 1)
     }
 }
+
+/// 带「本帧是否写过」标记的网格 —— 给 AC 预测用。
+///
+/// 旧做法每帧 `fill(0)` 整张 `AcVal` 网格（一个 720p 帧约 720 KB），但大多数帧
+/// 根本没有任何 `ac_pred` 块（真样本里是 0），那些初始化全是白写。
+/// 现在只清 `valid`（每格 1 字节，约 23 KB），读邻居时未写过的格子直接给默认零值 ——
+/// 与「整网格清零再逐块写」**逐位等价**。
+#[derive(Debug, Clone)]
+pub(crate) struct MaskedGrid<T> {
+    pub(crate) w: usize,
+    pub(crate) data: Vec<T>,
+    pub(crate) valid: Vec<u8>,
+}
+
+impl<T> Default for MaskedGrid<T> {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            data: Vec::new(),
+            valid: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy + Default> MaskedGrid<T> {
+    pub(crate) fn reset(&mut self, w: usize, h: usize) {
+        self.w = w + 2;
+        let len = (w + 2) * (h + 2);
+        if self.data.len() != len {
+            self.data.resize(len, T::default());
+            self.valid.resize(len, 0);
+        }
+        self.valid.fill(0);
+    }
+    #[inline]
+    pub(crate) fn get_or_default(&self, xy: usize) -> T {
+        if self.valid[xy] != 0 {
+            self.data[xy]
+        } else {
+            T::default()
+        }
+    }
+    #[inline]
+    pub(crate) fn slot_mut(&mut self, xy: usize) -> &mut T {
+        self.valid[xy] = 1;
+        &mut self.data[xy]
+    }
+}
