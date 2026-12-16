@@ -541,6 +541,62 @@ mod neon {
         }
     }
 
+    /// 行方向 8 点 IDCT。把 a0..a3 / b0..b3 放进 4 个 i32 车道的向量里，
+    /// 每个系数只做一次 `dup + mul + add`；DC-only 行保留标量的 `<< DC_SHIFT` 捷径。
+    pub unsafe fn idct_rows(block: *mut i16) {
+        use crate::idct::{DC_SHIFT, ROW_SHIFT, W1, W2, W3, W4, W5, W6, W7};
+        const C2: [i32; 4] = [W2 as i32, W6 as i32, -(W6 as i32), -(W2 as i32)];
+        const C1: [i32; 4] = [W1 as i32, W3 as i32, W5 as i32, W7 as i32];
+        const C3: [i32; 4] = [W3 as i32, -(W7 as i32), -(W1 as i32), -(W5 as i32)];
+        const C4: [i32; 4] = [W4 as i32, -(W4 as i32), -(W4 as i32), W4 as i32];
+        const C5: [i32; 4] = [W5 as i32, -(W1 as i32), W7 as i32, W3 as i32];
+        const C6: [i32; 4] = [W6 as i32, -(W2 as i32), W2 as i32, -(W6 as i32)];
+        const C7: [i32; 4] = [W7 as i32, -(W5 as i32), W3 as i32, -(W1 as i32)];
+        unsafe {
+            let bias = vdupq_n_s32(1 << (ROW_SHIFT - 1));
+            let w4v = vdupq_n_s32(W4 as i32);
+            let c2 = vld1q_s32(C2.as_ptr());
+            let c1 = vld1q_s32(C1.as_ptr());
+            let c3 = vld1q_s32(C3.as_ptr());
+            let c4 = vld1q_s32(C4.as_ptr());
+            let c5 = vld1q_s32(C5.as_ptr());
+            let c6 = vld1q_s32(C6.as_ptr());
+            let c7 = vld1q_s32(C7.as_ptr());
+            for y in 0..8usize {
+                let row = block.add(y * 8);
+                let r0 = *row as i32;
+                let r1 = *row.add(1) as i32;
+                let r2 = *row.add(2) as i32;
+                let r3 = *row.add(3) as i32;
+                let r4 = *row.add(4) as i32;
+                let r5 = *row.add(5) as i32;
+                let r6 = *row.add(6) as i32;
+                let r7 = *row.add(7) as i32;
+                if r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 && r7 == 0 {
+                    let t = ((r0 << DC_SHIFT) as u16) as i16;
+                    vst1q_s16(row, vdupq_n_s16(t));
+                    continue;
+                }
+                let mut a = vaddq_s32(vmulq_s32(vdupq_n_s32(r0), w4v), bias);
+                a = vaddq_s32(a, vmulq_s32(vdupq_n_s32(r2), c2));
+                let mut b = vmulq_s32(vdupq_n_s32(r1), c1);
+                b = vaddq_s32(b, vmulq_s32(vdupq_n_s32(r3), c3));
+                if (r4 | r5 | r6 | r7) != 0 {
+                    a = vaddq_s32(a, vmulq_s32(vdupq_n_s32(r4), c4));
+                    b = vaddq_s32(b, vmulq_s32(vdupq_n_s32(r5), c5));
+                    a = vaddq_s32(a, vmulq_s32(vdupq_n_s32(r6), c6));
+                    b = vaddq_s32(b, vmulq_s32(vdupq_n_s32(r7), c7));
+                }
+                let s = vshrq_n_s32::<{ ROW_SHIFT as i32 }>(vaddq_s32(a, b));
+                let d = vshrq_n_s32::<{ ROW_SHIFT as i32 }>(vsubq_s32(a, b));
+                let drev = vextq_s32::<2>(vrev64q_s32(d), vrev64q_s32(d));
+                let s16 = vmovn_s32(s);
+                let d16 = vmovn_s32(drev);
+                vst1q_s16(row, vcombine_s16(s16, d16));
+            }
+        }
+    }
+
     // ---- 半像素搬运（put_pixels 的 NEON 版）----
 
     /// 8 px 宽一行：半像素双抽头平均（`vhadd`/`vrhadd` 与标量公式逐位一致）。
@@ -785,6 +841,13 @@ pub(crate) fn put_pixels_fixed<const W: usize>(
         }
     }
     true
+}
+
+/// NEON 行方向 8 点 IDCT（每个非 DC 行在 4 个 i32 车道上并行算 a0..a3 / b0..b3）。
+#[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+pub(crate) fn idct_rows(block: &mut [i16; 64]) {
+    // SAFETY: `block` 是定长 64 的数组，NEON 只按 8 行 × 8 个 i16 读写。
+    unsafe { neon::idct_rows(block.as_mut_ptr()) }
 }
 
 /// NEON 列方向 8 点 IDCT（4 列 x 2 组，逐位对齐标量 `idct_columns_scalar`）。

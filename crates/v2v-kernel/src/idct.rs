@@ -15,9 +15,9 @@ pub(crate) const W5: u32 = 12873;
 pub(crate) const W6: u32 = 8867;
 pub(crate) const W7: u32 = 4520;
 
-const ROW_SHIFT: u32 = 11;
+pub(crate) const ROW_SHIFT: u32 = 11;
 pub(crate) const COL_SHIFT: u32 = 20;
-const DC_SHIFT: u32 = 3;
+pub(crate) const DC_SHIFT: u32 = 3;
 
 /// `(SUINT)w * x` —— 系数可正可负，按 C 的无符号回绕语义。
 #[inline]
@@ -97,6 +97,9 @@ fn clip(v: i32) -> u8 {
 /// 行变换 + 统计哪些行非零；全块为零时返回 `None`。
 fn idct_prepare(block: &mut [i16; 64]) -> Option<[bool; 8]> {
     // 行（**原地**：原来每行先拷进临时数组、算完再拷回去 —— 每块 16 次 16 字节拷贝）
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    crate::simd::idct_rows(block);
+    #[cfg(not(all(feature = "unsafe-kernels", target_arch = "aarch64")))]
     for y in 0..8 {
         let row: &mut [i16; 8] = (&mut block[y * 8..y * 8 + 8]).try_into().unwrap();
         idct_row(row);
@@ -560,6 +563,44 @@ mod tests {
                 let rows_s = idct_columns_scalar(&b, &nz);
                 assert_eq!(rows_n, rows_s, "round={round}");
             }
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-kernels", target_arch = "aarch64"))]
+    #[test]
+    fn neon_row_transform_matches_scalar() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 11) as i32) as i16
+        };
+        for round in 0..500 {
+            let mut block = [0i16; 64];
+            for c in block.iter_mut() {
+                *c = next();
+            }
+            if round % 4 == 0 {
+                // 制造若干 DC-only / 全零行，覆盖 DC 捷径。
+                for y in (0..8).step_by(2) {
+                    for x in 1..8 {
+                        block[y * 8 + x] = 0;
+                    }
+                }
+            }
+            if round % 7 == 0 {
+                // 极端值覆盖 32 位回绕。
+                for c in block.iter_mut() {
+                    *c = if next() & 1 == 0 { i16::MIN } else { i16::MAX };
+                }
+            }
+            let mut a = block;
+            let mut b = block;
+            crate::simd::idct_rows(&mut a);
+            for y in 0..8 {
+                let row: &mut [i16; 8] = (&mut b[y * 8..y * 8 + 8]).try_into().unwrap();
+                idct_row(row);
+            }
+            assert_eq!(a, b, "round={round}");
         }
     }
 
