@@ -161,6 +161,19 @@ pub fn put_pixels(
     } else {
         (1u32, 2u32)
     };
+    // 生产路径只有 16（亮度）与 8（色度）两种宽度；定长切片让 LLVM 把
+    // 「逐行拷贝」内联成向量 load/store，而不是每行一次 `memcpy` 调用。
+    match w {
+        16 => {
+            put_rows_fixed::<16>(dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2);
+            return;
+        }
+        8 => {
+            put_rows_fixed::<8>(dst, dstride, dx, dy, src, sstride, sx, sy, h, hx, hy, r1, r2);
+            return;
+        }
+        _ => {}
+    }
     // 横向半像素要多读一格（`src_x + w`）；纵向半像素才碰下一行。
     let sw = w + usize::from(hx);
     for y in 0..h {
@@ -168,13 +181,7 @@ pub fn put_pixels(
         let top = &src[base..base + sw];
         let dbase = (dy + y) * dstride + dx;
         let d = &mut dst[dbase..dbase + w];
-        // ⚠️ 三个平均分支都写成 `zip`/`windows(2)` 的形态（「正好 w 个」由类型保证，
-        // 内层是纯算术）—— 与 `sad_luma16`/`mspel8_v` 同一套写法。
-        // 逐像素的公式与舍入常数一个字没动。
         match (hx, hy) {
-            // ⚠️ 不用 `copy_from_slice`：w = 8/16 这种小尺寸它会变成一次真的
-            // `memcpy` 调用（实测 `memmove` 占 MP43 解码的 8%）。`zip` 循环
-            // 让 LLVM 内联成几条向量指令。
             (false, false) => {
                 for (slot, v) in d.iter_mut().zip(top.iter()) {
                     *slot = *v;
@@ -200,6 +207,77 @@ pub fn put_pixels(
                     .zip(top.windows(2).zip(bot.windows(2)))
                 {
                     *slot = ((t[0] as u32 + t[1] as u32 + b[0] as u32 + b[1] as u32 + r2) >> 2)
+                        as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 定宽行的半像素搬运：相位分支提到行循环外，行缓冲用定长数组（无逐字节边界检查）。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn put_rows_fixed<const W: usize>(
+    dst: &mut [u8],
+    dstride: usize,
+    dx: usize,
+    dy: usize,
+    src: &[u8],
+    sstride: usize,
+    sx: usize,
+    sy: usize,
+    h: usize,
+    hx: bool,
+    hy: bool,
+    r1: u32,
+    r2: u32,
+) {
+    match (hx, hy) {
+        (false, false) => {
+            for y in 0..h {
+                let base = (sy + y) * sstride + sx;
+                let v: [u8; W] = src[base..base + W].try_into().unwrap();
+                let db = (dy + y) * dstride + dx;
+                dst[db..db + W].copy_from_slice(&v);
+            }
+        }
+        (true, false) => {
+            for y in 0..h {
+                let base = (sy + y) * sstride + sx;
+                let a: [u8; W] = src[base..base + W].try_into().unwrap();
+                let b: [u8; W] = src[base + 1..base + 1 + W].try_into().unwrap();
+                let db = (dy + y) * dstride + dx;
+                let d: &mut [u8; W] = (&mut dst[db..db + W]).try_into().unwrap();
+                for i in 0..W {
+                    d[i] = ((a[i] as u32 + b[i] as u32 + r1) >> 1) as u8;
+                }
+            }
+        }
+        (false, true) => {
+            for y in 0..h {
+                let base = (sy + y) * sstride + sx;
+                let a: [u8; W] = src[base..base + W].try_into().unwrap();
+                let b: [u8; W] = src[base + sstride..base + sstride + W].try_into().unwrap();
+                let db = (dy + y) * dstride + dx;
+                let d: &mut [u8; W] = (&mut dst[db..db + W]).try_into().unwrap();
+                for i in 0..W {
+                    d[i] = ((a[i] as u32 + b[i] as u32 + r1) >> 1) as u8;
+                }
+            }
+        }
+        (true, true) => {
+            for y in 0..h {
+                let base = (sy + y) * sstride + sx;
+                let a: [u8; W] = src[base..base + W].try_into().unwrap();
+                let b: [u8; W] = src[base + 1..base + 1 + W].try_into().unwrap();
+                let c: [u8; W] =
+                    src[base + sstride..base + sstride + W].try_into().unwrap();
+                let e: [u8; W] =
+                    src[base + sstride + 1..base + sstride + 1 + W].try_into().unwrap();
+                let db = (dy + y) * dstride + dx;
+                let d: &mut [u8; W] = (&mut dst[db..db + W]).try_into().unwrap();
+                for i in 0..W {
+                    d[i] = ((a[i] as u32 + b[i] as u32 + c[i] as u32 + e[i] as u32 + r2) >> 2)
                         as u8;
                 }
             }
