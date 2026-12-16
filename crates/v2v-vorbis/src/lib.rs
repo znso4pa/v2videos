@@ -307,9 +307,18 @@ impl Decoder {
             // （384 ms vs 374 ms）—— 频谱的符号并不像音频那样随机，分支预测
             // 在这里够用，而 `2·mask−1` 那套乘加是实打实多出来的运算。
             // 结论：**别按直觉判断分支是否可预测，量。**
-            for k in 0..half {
-                let mv = self.spectra[m][k];
-                let av = self.spectra[a][k];
+            // 一次借出两个声道切片：内层只走迭代器，不再每个样本做四次
+            // `Vec` 下标的边界检查。
+            let (sm, sa) = if m < a {
+                let (lo, hi) = self.spectra.split_at_mut(a);
+                (&mut lo[m], &mut hi[0])
+            } else {
+                let (lo, hi) = self.spectra.split_at_mut(m);
+                (&mut hi[0], &mut lo[a])
+            };
+            for (mk, ak) in sm.iter_mut().zip(sa.iter_mut()) {
+                let mv = *mk;
+                let av = *ak;
                 let (nm, na) = if mv > 0.0 {
                     if av > 0.0 {
                         (mv, mv - av)
@@ -321,8 +330,8 @@ impl Decoder {
                 } else {
                     (mv - av, mv)
                 };
-                self.spectra[m][k] = nm;
-                self.spectra[a][k] = na;
+                *mk = nm;
+                *ak = na;
             }
         }
 
