@@ -123,8 +123,7 @@ pub struct WmaDecoder {
     coef_vlc: [Vlc; 2],
     /// 指数 VLC（AAC scalefactor 表；v1 与 `use_exp_vlc=1` 用）。
     exp_vlc: Vlc,
-    run_table: [Vec<u16>; 2],
-    level_table: [Vec<f32>; 2],
+    coef_table: [Vec<u32>; 2],
     hgain_vlc: Vlc,
 
     // ---- 块/帧状态 ----
@@ -324,8 +323,8 @@ impl WmaDecoder {
             }
         }
         let t0 = coef_vlc_table * 2;
-        let (vlc0, run0, lev0) = build_coef_vlc(t0);
-        let (vlc1, run1, lev1) = build_coef_vlc(t0 + 1);
+        let (vlc0, table0) = build_coef_vlc(t0);
+        let (vlc1, table1) = build_coef_vlc(t0 + 1);
 
         let hgain_vlc = Vlc::from_lengths(&HGAIN_TAB);
         let exp_vlc = Vlc::from_codes(&EXP_VLC);
@@ -347,8 +346,7 @@ impl WmaDecoder {
             noise_index: 0,
             coef_vlc: [vlc0, vlc1],
             exp_vlc,
-            run_table: [run0, run1],
-            level_table: [lev0, lev1],
+            coef_table: [table0, table1],
             hgain_vlc,
             reset_block_lengths: true,
             prev_block_len_bits: frame_len_bits,
@@ -998,16 +996,16 @@ impl WmaDecoder {
     ) -> Result<()> {
         let frame_len_bits = self.params.frame_len_bits;
         let coef_mask = self.block_len - 1;
+        let vlc = &self.coef_vlc[tindex];
+        let coef_table = &self.coef_table[tindex];
+        let coefs = &mut self.coefs1[ch][..self.block_len];
         while offset < num_coefs {
-            let code = self.coef_vlc[tindex].decode(r)? as usize;
+            let code = vlc.decode(r)? as usize;
             if code > 1 {
-                offset += self.run_table[tindex][code] as usize;
-                let sign = r.bit()? as i32 - 1;
-                let mut lv = self.level_table[tindex][code];
-                if sign == -1 {
-                    lv = -lv;
-                }
-                self.coefs1[ch][offset & coef_mask] = lv;
+                let entry = coef_table[code];
+                offset += (entry & 0xffff) as usize;
+                let lv = (entry >> 16) as f32;
+                coefs[offset & coef_mask] = if r.bit()? == 0 { -lv } else { lv };
             } else if code == 1 {
                 break; // EOB
             } else {
@@ -1015,7 +1013,7 @@ impl WmaDecoder {
                 let level = r.get(coef_nb_bits)? as i32;
                 offset += r.get(frame_len_bits)? as usize;
                 let sign = r.bit()? as i32 - 1;
-                self.coefs1[ch][offset & coef_mask] = ((level ^ sign) - sign) as f32;
+                coefs[offset & coef_mask] = ((level ^ sign) - sign) as f32;
             }
             offset += 1;
         }
@@ -1057,7 +1055,7 @@ fn total_gain_to_bits(total_gain: i32) -> u32 {
 }
 
 /// 建一套系数 VLC（`init_coef_vlc`）。
-fn build_coef_vlc(table: usize) -> (Vlc, Vec<u16>, Vec<f32>) {
+fn build_coef_vlc(table: usize) -> (Vlc, Vec<u32>) {
     let codes: &[(u32, u8)] = match table {
         0 => &COEF0_CODES,
         1 => &COEF1_CODES,
@@ -1075,10 +1073,9 @@ fn build_coef_vlc(table: usize) -> (Vlc, Vec<u16>, Vec<f32>) {
         _ => &COEF5_LEVELS,
     };
     let n = codes.len();
-    let mut run_table = vec![0u16; n];
-    let mut level_table = vec![0f32; n];
+    let mut coef_table = vec![0u32; n];
     let mut i = 2usize;
-    let mut level = 1f32;
+    let mut level = 1u32;
     let mut k = 0usize;
     while i < n && k < levels.len() {
         let l = levels[k] as usize;
@@ -1087,13 +1084,12 @@ fn build_coef_vlc(table: usize) -> (Vlc, Vec<u16>, Vec<f32>) {
             if i >= n {
                 break;
             }
-            run_table[i] = j as u16;
-            level_table[i] = level;
+            coef_table[i] = (j as u32) | (level << 16);
             i += 1;
         }
-        level += 1.0;
+        level += 1;
     }
-    (Vlc::from_codes(codes), run_table, level_table)
+    (Vlc::from_codes(codes), coef_table)
 }
 
 /// v2 的硬编码指数频带表（`exponent_band_*`，`a = frame_len_bits - 7 - k < 3` 时用）。
