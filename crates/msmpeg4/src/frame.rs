@@ -1216,9 +1216,17 @@ impl Decoder {
 }
 
 fn crop(src: &[u8], sw: usize, cw: usize, ch: usize) -> Vec<u8> {
+    if cw == 0 || ch == 0 {
+        return Vec::new();
+    }
+    // 宽度本来就对齐（宏块宽 16 的倍数时最常见）：平面行距 == 可见宽，
+    // 直接一趟整块拷过去，省掉逐行 720 次小 memcpy 的调用开销。
+    if sw == cw {
+        return src[..cw * ch].to_vec();
+    }
     let mut out = vec![0u8; cw * ch];
-    for row in 0..ch {
-        out[row * cw..row * cw + cw].copy_from_slice(&src[row * sw..row * sw + cw]);
+    for (dst, row) in out.chunks_exact_mut(cw).zip(src.chunks_exact(sw)) {
+        dst.copy_from_slice(&row[..cw]);
     }
     out
 }
