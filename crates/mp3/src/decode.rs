@@ -475,7 +475,8 @@ impl Granule {
             }
             let gain = gains[(exponent - MIN_EXP) as usize];
             for (y, &x) in out[start..end].iter_mut().zip(&ints[start..end]) {
-                *y = gain * pow[x.unsigned_abs() as usize] * f64::from(x.signum());
+                let value = gain * pow[x.unsigned_abs() as usize];
+                *y = if x < 0 { -value } else { value };
             }
             start = end;
         }
