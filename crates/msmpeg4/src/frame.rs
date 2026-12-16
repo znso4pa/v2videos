@@ -1328,22 +1328,34 @@ pub fn decode_i_frame(data: &[u8], width: u32, height: u32) -> Result<Frame> {
 #[inline]
 fn mc_copy_zero(dest: &mut Planes, refp: &Planes, mbx: usize, mby: usize) {
     let pw = dest.pw;
-    let y0 = mby * 16;
     let x0 = mbx * 16;
-    for y in 0..16 {
-        let off = (y0 + y) * pw + x0;
-        let s: [u8; 16] = refp.y[off..off + 16].try_into().unwrap();
-        dest.y[off..off + 16].copy_from_slice(&s);
+    let yoff = mby * 16 * pw;
+    for (s, d) in refp.y[yoff..]
+        .chunks_exact(pw)
+        .zip(dest.y[yoff..].chunks_exact_mut(pw))
+        .take(16)
+    {
+        let v: [u8; 16] = s[x0..x0 + 16].try_into().unwrap();
+        d[x0..x0 + 16].copy_from_slice(&v);
     }
     let cw = pw / 2;
-    let cy = mby * 8;
-    let cx = mbx * 8;
-    for y in 0..8 {
-        let off = (cy + y) * cw + cx;
-        let su: [u8; 8] = refp.u[off..off + 8].try_into().unwrap();
-        let sv: [u8; 8] = refp.v[off..off + 8].try_into().unwrap();
-        dest.u[off..off + 8].copy_from_slice(&su);
-        dest.v[off..off + 8].copy_from_slice(&sv);
+    let x0 = mbx * 8;
+    let off = mby * 8 * cw;
+    for (s, d) in refp.u[off..]
+        .chunks_exact(cw)
+        .zip(dest.u[off..].chunks_exact_mut(cw))
+        .take(8)
+    {
+        let v: [u8; 8] = s[x0..x0 + 8].try_into().unwrap();
+        d[x0..x0 + 8].copy_from_slice(&v);
+    }
+    for (s, d) in refp.v[off..]
+        .chunks_exact(cw)
+        .zip(dest.v[off..].chunks_exact_mut(cw))
+        .take(8)
+    {
+        let v: [u8; 8] = s[x0..x0 + 8].try_into().unwrap();
+        d[x0..x0 + 8].copy_from_slice(&v);
     }
 }
 
