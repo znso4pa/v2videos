@@ -448,19 +448,18 @@ impl WmaDecoder {
         // 表现为「有的帧几乎正确、有的帧几乎静音」交替出现。
         if !self.last_superframe.is_empty() {
             let mut acc = std::mem::take(&mut self.last_superframe);
-            let mut bitpos = acc.len() * 8;
-            for _ in 0..bit_offset {
-                let bit = r.bit()?;
-                if bitpos % 8 == 0 {
-                    acc.push(0);
-                }
-                let last = acc.len() - 1;
-                acc[last] |= (bit as u8) << (7 - (bitpos % 8));
-                bitpos += 1;
+            let mut remaining = bit_offset;
+            while remaining >= 8 {
+                acc.push(r.get(8)? as u8);
+                remaining -= 8;
+            }
+            if remaining > 0 {
+                acc.push((r.get(remaining as u32)? as u8) << (8 - remaining));
             }
             let mut rr = BitReader::new(&acc);
             rr.skip(self.last_bitoffset)?;
             frames.push(self.decode_frame(&mut rr)?);
+            self.last_superframe = acc;
             nb_frames -= 1;
         }
 
@@ -478,11 +477,10 @@ impl WmaDecoder {
         let consumed = rr.bit_pos() + ((bit_offset + 4 + 4 + p.byte_offset_bits as usize + 3) & !7);
         self.last_bitoffset = consumed & 7;
         let byte = consumed >> 3;
-        self.last_superframe = if byte <= payload.len() {
-            payload[byte..].to_vec()
-        } else {
-            Vec::new()
-        };
+        self.last_superframe.clear();
+        if byte <= payload.len() {
+            self.last_superframe.extend_from_slice(&payload[byte..]);
+        }
         Ok(frames)
     }
 
