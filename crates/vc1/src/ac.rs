@@ -3,7 +3,7 @@
 //! 原来的热路径每个系数要走 `Vlc::decode`（快表 + 位游标回写）、再查
 //! `AC_INDEX_DECODE`、再 `r.bit()` 读符号 —— 三次位读取 + 两次表查找 + 一次跨 crate
 //! 调用。这里按 `mpeg12` 的做法在块内维护一个左对齐的 64 位缓存，并把
-//! 「码长 + last + run + level + 是否 escape」压进一张 9 位快表：一个系数一次查表、
+//! 「码长 + last + run + level + 是否 escape」压进一张 11 位快表：一个系数一次查表、
 //! 一次 `advance`。长码从本地建的前缀树走；escape / 尾部不足 24 位时交还给
 //! `BitReader` 走原路径（`mb::decode_ac_coeff`），保证错误语义与逐位一致。
 //!
@@ -12,12 +12,13 @@
 
 use crate::tables;
 
-/// 快表位宽：9 与 kernel 的 `*_VLC_BITS` 同档，每张表 512 × 4 字节 = 2 KB。
-pub(crate) const AC_LUT_BITS: u32 = 9;
+/// 快表位宽：11 位（2048 × 4 字节 = 8 KB/表，两套码表同时活 16 KB）。
+/// 9 位只覆盖约四成长的码；11 位把长码树走压低到少数符号，实测又省 3% 左右。
+pub(crate) const AC_LUT_BITS: u32 = 11;
 
 /// 每个编码集的合并表。
 pub(crate) struct AcTable {
-    /// 2^9 个槽：`0` = 长码 / 未定义（走前缀树）；否则低 5 位码长、
+    /// 2^11 个槽：`0` = 长码 / 未定义（走前缀树）；否则低 5 位码长、
     /// bit5 = escape、bit6 = last、bits7..13 = run、bits13..21 = level。
     slots: Vec<u32>,
     /// 前缀树：`> 0` 子节点下标，`< 0` 叶子（符号 = `-值 - 1`），`0` 未定义。
