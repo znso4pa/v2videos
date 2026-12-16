@@ -107,6 +107,7 @@ fn chroma_len(n: usize) -> usize {
 struct Taps {
     first: Vec<isize>,
     w: Vec<Vec<i32>>,
+    nonneg: bool,
 }
 
 impl Taps {
@@ -118,6 +119,7 @@ impl Taps {
 
         let mut first = Vec::with_capacity(dst);
         let mut w = Vec::with_capacity(dst);
+        let mut nonneg = algo == Algo::Bilinear;
         for d in 0..dst {
             let c = ((2 * d as i64 + 1) * src as i64) * 128 / dst as i64 - 128;
             // 抽头覆盖 [c − sup, c + sup]，两端都按 floor 取整（负数要向下）。
@@ -127,10 +129,13 @@ impl Taps {
                 .map(|i| kernel(algo, (c - i * 256).abs(), sup))
                 .collect();
             normalize(&mut row);
+            if nonneg && row.iter().any(|&x| x < 0) {
+                nonneg = false;
+            }
             first.push(lo as isize);
             w.push(row.into_iter().map(|x| x as i32).collect());
         }
-        Self { first, w }
+        Self { first, w, nonneg }
     }
 }
 
@@ -287,16 +292,29 @@ fn h_conv(src: &[u8], sw: usize, sh: usize, t: &Taps) -> Vec<u16> {
         padded[pad_l..pad_l + sw].copy_from_slice(row);
         padded[pad_l + sw..].fill(row[sw - 1]);
         let dst = &mut out[y * dw..y * dw + dw];
-        for (d, o) in dst.iter_mut().enumerate() {
-            let start = (t.first[d] + pad_l as isize) as usize;
-            let taps = &padded[start..start + t.w[d].len()];
-            let mut sum = 0i64;
-            for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
-                sum += i64::from(px) * i64::from(wk);
+        if t.nonneg {
+            for (d, o) in dst.iter_mut().enumerate() {
+                let start = (t.first[d] + pad_l as isize) as usize;
+                let taps = &padded[start..start + t.w[d].len()];
+                // 双线性权重非负且和恰为 65536：255·65536 < 2²⁵，u32 就够。
+                let mut sum = 0u32;
+                for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
+                    sum += u32::from(px) * wk as u32;
+                }
+                *o = ((sum + 128) >> 8) as u16;
             }
-            // 权重 16 位 → 结果是 1/65536 像素；右移 8 得中间平面的 1/256 单位。
-            // 负权重会让中间值越界（振铃），必须 clamp。
-            *o = ((sum + 128) >> 8).clamp(0, 65280) as u16;
+        } else {
+            for (d, o) in dst.iter_mut().enumerate() {
+                let start = (t.first[d] + pad_l as isize) as usize;
+                let taps = &padded[start..start + t.w[d].len()];
+                let mut sum = 0i64;
+                for (&px, &wk) in taps.iter().zip(t.w[d].iter()) {
+                    sum += i64::from(px) * i64::from(wk);
+                }
+                // 权重 16 位 → 结果是 1/65536 像素；右移 8 得中间平面的 1/256 单位。
+                // 负权重会让中间值越界（振铃），必须 clamp。
+                *o = ((sum + 128) >> 8).clamp(0, 65280) as u16;
+            }
         }
     }
     out
@@ -307,20 +325,39 @@ fn v_conv(mid: &[u16], dw: usize, sh: usize, t: &Taps) -> Vec<u8> {
     let dh = t.first.len();
     let mut out = vec![0u8; dw * dh];
     // 抽头在外、像素在内：每行连续读 / 累加（旧写法按像素遍历抽头，每步跨一行）。
-    let mut acc = vec![0i64; dw];
-    for (d, dst) in out.chunks_mut(dw).enumerate() {
-        acc.fill(0);
-        for (k, &wk) in t.w[d].iter().enumerate() {
-            let row = at(t.first[d] + k as isize, sh) * dw;
-            let src = &mid[row..row + dw];
-            let wk = i64::from(wk);
-            for (a, &v) in acc.iter_mut().zip(src.iter()) {
-                *a += i64::from(v) * wk;
+    if t.nonneg {
+        // 中间值 ≤ 65280、权重非负且和 65536：最大和 + 2²³ < 2³²，u32 精确。
+        let mut acc = vec![0u32; dw];
+        for (d, dst) in out.chunks_mut(dw).enumerate() {
+            acc.fill(0);
+            for (k, &wk) in t.w[d].iter().enumerate() {
+                let row = at(t.first[d] + k as isize, sh) * dw;
+                let src = &mid[row..row + dw];
+                let wk = wk as u32;
+                for (a, &v) in acc.iter_mut().zip(src.iter()) {
+                    *a += u32::from(v) * wk;
+                }
+            }
+            for (o, &sum) in dst.iter_mut().zip(acc.iter()) {
+                *o = ((sum + (1 << 23)) >> 24) as u8;
             }
         }
-        for (o, &sum) in dst.iter_mut().zip(acc.iter()) {
-            // 中间平面是 1/256 单位、权重 16 位 → 合计 2²⁴，右移 24 回到 8 位。
-            *o = ((sum + (1 << 23)) >> 24).clamp(0, 255) as u8;
+    } else {
+        let mut acc = vec![0i64; dw];
+        for (d, dst) in out.chunks_mut(dw).enumerate() {
+            acc.fill(0);
+            for (k, &wk) in t.w[d].iter().enumerate() {
+                let row = at(t.first[d] + k as isize, sh) * dw;
+                let src = &mid[row..row + dw];
+                let wk = i64::from(wk);
+                for (a, &v) in acc.iter_mut().zip(src.iter()) {
+                    *a += i64::from(v) * wk;
+                }
+            }
+            for (o, &sum) in dst.iter_mut().zip(acc.iter()) {
+                // 中间平面是 1/256 单位、权重 16 位 → 合计 2²⁴，右移 24 回到 8 位。
+                *o = ((sum + (1 << 23)) >> 24).clamp(0, 255) as u8;
+            }
         }
     }
     out
