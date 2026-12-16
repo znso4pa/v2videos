@@ -136,11 +136,8 @@ mod neon {
     /// 一行的 16 通道绝对差之和（NEON 值进、标量出）。
     #[inline(always)]
     unsafe fn row_sad_v(cur: uint8x16_t, interp: uint8x16_t) -> u32 {
-        // `vpadalq_u8`：把 u8x16 相邻两两相加、累进 u16x8（单行最多 16×255=4080，不溢出）。
-        unsafe {
-            let d = vabdq_u8(cur, interp);
-            vaddvq_u16(vpadalq_u8(vdupq_n_u16(0), d)) as u32
-        }
+        // `vaddlvq_u8`：16 个 u8 直接横向求和成 u16（单行最多 16×255=4080，不溢出）。
+        unsafe { vaddlvq_u8(vabdq_u8(cur, interp)) as u32 }
     }
 
     /// 半像素插值在**寄存器里**做：旧实现先写 `rv[16]` 再读一遍，这里省掉两趟内存。
@@ -196,21 +193,43 @@ mod neon {
         let (hx, hy) = (dxy & 1 != 0, dxy & 2 != 0);
         let r2 = vdupq_n_u16(if no_rounding { 1 } else { 2 });
         let mut acc = 0u32;
-        for r in 0..16usize {
-            let row = base + r * pw;
-            let crow = vld1q_u8(cur.add(r * 16));
-            let p = refp.add(row);
-            let sad = match (hx, hy) {
-                (false, false) => row_sad_v(crow, vld1q_u8(p)),
-                (true, false) => row_sad_v(
-                    crow,
-                    hpel2(vld1q_u8(p), vld1q_u8(p.add(1)), no_rounding),
-                ),
-                (false, true) => row_sad_v(
-                    crow,
-                    hpel2(vld1q_u8(p), vld1q_u8(p.add(pw)), no_rounding),
-                ),
-                (true, true) => {
+        let mut p = refp.add(base);
+        let mut c = cur;
+        match (hx, hy) {
+            (false, false) => {
+                for _ in 0..16usize {
+                    acc += row_sad_v(vld1q_u8(c), vld1q_u8(p));
+                    if acc >= cap {
+                        return cap;
+                    }
+                    p = p.add(pw);
+                    c = c.add(16);
+                }
+            }
+            (true, false) => {
+                for _ in 0..16usize {
+                    let ip = hpel2(vld1q_u8(p), vld1q_u8(p.add(1)), no_rounding);
+                    acc += row_sad_v(vld1q_u8(c), ip);
+                    if acc >= cap {
+                        return cap;
+                    }
+                    p = p.add(pw);
+                    c = c.add(16);
+                }
+            }
+            (false, true) => {
+                for _ in 0..16usize {
+                    let ip = hpel2(vld1q_u8(p), vld1q_u8(p.add(pw)), no_rounding);
+                    acc += row_sad_v(vld1q_u8(c), ip);
+                    if acc >= cap {
+                        return cap;
+                    }
+                    p = p.add(pw);
+                    c = c.add(16);
+                }
+            }
+            (true, true) => {
+                for _ in 0..16usize {
                     let ip = hpel4(
                         vld1q_u8(p),
                         vld1q_u8(p.add(1)),
@@ -218,12 +237,13 @@ mod neon {
                         vld1q_u8(p.add(pw + 1)),
                         r2,
                     );
-                    row_sad_v(crow, ip)
+                    acc += row_sad_v(vld1q_u8(c), ip);
+                    if acc >= cap {
+                        return cap;
+                    }
+                    p = p.add(pw);
+                    c = c.add(16);
                 }
-            };
-            acc += sad;
-            if acc >= cap {
-                return cap;
             }
         }
         acc
