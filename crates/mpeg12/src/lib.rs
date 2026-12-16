@@ -334,6 +334,41 @@ pub fn split_units(es: &[u8]) -> Vec<(u8, &[u8])> {
     out
 }
 
+/// 找第一个 `code == want` 的 start code，返回它的载荷（到下一个 start code 之前）。
+///
+/// 与 `split_units(es)` 的切法**逐字节相同**，但不构造整张单元表 —— `decode` 里
+/// 每帧只为找 picture coding extension（`0xB5`）调一次，那个单元就在图像头后面
+/// 十几字节处，没必要把整帧的 slice 全扫一遍再挑。
+pub(crate) fn first_unit_payload(es: &[u8], want: u8) -> Option<&[u8]> {
+    let len = es.len();
+    let mut i = 0;
+    let mut body_start: Option<usize> = None;
+    while i + 3 < len {
+        while i + 8 <= len {
+            let w = u64::from_be_bytes(es[i..i + 8].try_into().unwrap());
+            if has_zero_byte(w) {
+                break;
+            }
+            i += 8;
+        }
+        if i + 3 >= len {
+            break;
+        }
+        if es[i] == 0 && es[i + 1] == 0 && es[i + 2] == 1 {
+            if let Some(s) = body_start {
+                return Some(&es[s..i.max(s)]);
+            }
+            if es[i + 3] == want {
+                body_start = Some(i + 4);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    body_start.map(|s| &es[s..len])
+}
+
 /// 把码流切成图像，附带每帧的头。
 ///
 /// 一个图像的范围从它的 picture start code 到下一个 picture start code
@@ -467,6 +502,17 @@ mod tests {
                 expect(&data, &starts),
                 "case {case} len {len} dense {dense}"
             );
+            for want in [0x00u8, 0xB3, 0xB5, 0xB8, 1] {
+                let first = split_units(&data)
+                    .into_iter()
+                    .find(|(code, _)| *code == want)
+                    .map(|(_, p)| p);
+                assert_eq!(
+                    first_unit_payload(&data, want),
+                    first,
+                    "first_unit_payload case {case} want {want:#04x}"
+                );
+            }
         }
         assert!(checked > 100, "有效用例太少（{checked}），测试没覆盖到东西");
 

@@ -1780,10 +1780,8 @@ fn block_tables(ext: Option<&crate::PictureCodingExtension>) -> BlockTables<'sta
 
 /// 在图像数据里找 picture coding extension（`00 00 01 B5`，id = 8）。
 fn picture_extension(data: &[u8]) -> Option<crate::PictureCodingExtension> {
-    crate::split_units(data)
-        .iter()
-        .find(|(code, _)| *code == 0xB5)
-        .and_then(|(_, payload)| crate::PictureCodingExtension::parse(payload))
+    crate::first_unit_payload(data, 0xB5)
+        .and_then(crate::PictureCodingExtension::parse)
 }
 
 /// MPEG-2 扩展头校验：只支持 progressive 帧图、4:2:0、`frame_pred_frame_dct`。
