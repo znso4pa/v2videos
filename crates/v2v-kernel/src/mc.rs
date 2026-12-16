@@ -240,6 +240,14 @@ fn put_rows_generic(
     }
 }
 
+/// 双抽头舍入平均：`r1` 为 0（截断）或 1（+1 舍入）。
+/// 用 u8 的位运算写，避免编译器把每个像素拓宽到 u32 再缩回来。
+#[inline(always)]
+fn avg2_u8(a: u8, b: u8, r1: u8) -> u8 {
+    let x = a ^ b;
+    (a & b) + (x >> 1) + (x & r1)
+}
+
 /// 定宽行的半像素搬运：相位分支提到行循环外，行缓冲用定长数组（无逐字节边界检查）。
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -268,6 +276,7 @@ fn put_rows_fixed<const W: usize>(
             }
         }
         (true, false) => {
+            let r1 = r1 as u8;
             for y in 0..h {
                 let base = (sy + y) * sstride + sx;
                 let a: [u8; W] = src[base..base + W].try_into().unwrap();
@@ -275,11 +284,12 @@ fn put_rows_fixed<const W: usize>(
                 let db = (dy + y) * dstride + dx;
                 let d: &mut [u8; W] = (&mut dst[db..db + W]).try_into().unwrap();
                 for i in 0..W {
-                    d[i] = ((a[i] as u32 + b[i] as u32 + r1) >> 1) as u8;
+                    d[i] = avg2_u8(a[i], b[i], r1);
                 }
             }
         }
         (false, true) => {
+            let r1 = r1 as u8;
             for y in 0..h {
                 let base = (sy + y) * sstride + sx;
                 let a: [u8; W] = src[base..base + W].try_into().unwrap();
@@ -287,7 +297,7 @@ fn put_rows_fixed<const W: usize>(
                 let db = (dy + y) * dstride + dx;
                 let d: &mut [u8; W] = (&mut dst[db..db + W]).try_into().unwrap();
                 for i in 0..W {
-                    d[i] = ((a[i] as u32 + b[i] as u32 + r1) >> 1) as u8;
+                    d[i] = avg2_u8(a[i], b[i], r1);
                 }
             }
         }
