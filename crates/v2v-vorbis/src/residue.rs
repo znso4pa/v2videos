@@ -361,6 +361,12 @@ fn decode_partition(
     tmp: &mut Vec<f32>,
 ) -> Result<()> {
     let dim = book.dimensions;
+    let vq = book
+        .vq
+        .as_ref()
+        .ok_or_else(|| Error::Bad("这个码本没有 VQ 查表，不能用在 VQ 上下文".into()))?;
+    debug_assert_eq!(vq.dimensions, dim);
+    let values = &vq.values;
     tmp.clear();
     if kind == 0 {
         let step = n / dim;
@@ -381,17 +387,77 @@ fn decode_partition(
         }
     } else {
         // type 1（type 2 也走这里）：分区内顺序摆。
-        let mut i = 0usize;
-        while i < n {
-            let entry = book.decode_vector(bit)?;
-            for j in 0..dim {
-                let k = offset + i + j;
-                if k < v.len() {
-                    v[k] += entry[j];
+        // 常见维度（2 / 4）各写一个展开循环：VQ 表在循环外取一次，
+        // 满向量时整块累加，只有分区尾那一两个向量才逐元素判越界。
+        let vlen = v.len();
+        match dim {
+            2 => {
+                let mut i = 0usize;
+                while i < n {
+                    let sym = book.decode_scalar(bit)?;
+                    let base = sym * 2;
+                    let entry = &values[base..base + 2];
+                    let at = offset + i;
+                    let avail = vlen.saturating_sub(at);
+                    if avail >= 2 {
+                        let &[e0, e1] = entry else { unreachable!() };
+                        let [d0, d1] = &mut v[at..at + 2] else { unreachable!() };
+                        *d0 += e0;
+                        *d1 += e1;
+                    } else {
+                        if avail >= 1 {
+                            v[at] += entry[0];
+                        }
+                        if avail >= 2 {
+                            v[at + 1] += entry[1];
+                        }
+                    }
+                    i += 2;
                 }
             }
-            i += dim;
+            4 => {
+                let mut i = 0usize;
+                while i < n {
+                    let sym = book.decode_scalar(bit)?;
+                    let base = sym * 4;
+                    let entry = &values[base..base + 4];
+                    let at = offset + i;
+                    let avail = vlen.saturating_sub(at);
+                    if avail >= 4 {
+                        let &[e0, e1, e2, e3] = entry else { unreachable!() };
+                        let [d0, d1, d2, d3] = &mut v[at..at + 4] else { unreachable!() };
+                        *d0 += e0;
+                        *d1 += e1;
+                        *d2 += e2;
+                        *d3 += e3;
+                    } else {
+                        for j in 0..4 {
+                            if j < avail {
+                                v[at + j] += entry[j];
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+            }
+            _ => {
+                let mut i = 0usize;
+                while i < n {
+                    let sym = book.decode_scalar(bit)?;
+                    let base = sym * dim;
+                    let entry = &values[base..base + dim];
+                    let at = offset + i;
+                    for j in 0..dim {
+                        let k = at + j;
+                        if k < vlen {
+                            v[k] += entry[j];
+                        }
+                    }
+                    i += dim;
+                }
+            }
         }
+        let _ = vq;
     }
     Ok(())
 }
