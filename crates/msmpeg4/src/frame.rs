@@ -33,7 +33,7 @@
 //! （`v_edge_pos = mb_height*16`，比真实高度最多多出 15 行），
 //! 所以 `Decoder` 内部存的是宏块对齐、未裁剪的平面；对外吐的 `Frame` 才是裁过的。
 
-use crate::block::{decode_ac, rl_table_for_standard, AcCtx};
+use crate::block::{decode_ac, decode_ac_tracked, rl_table_for_standard, AcCtx};
 use crate::grid::Grid;
 use crate::header::{
     decode012 as v2v_msmpeg4_decode012, parse_frame_header, parse_wmv2_frame, HeaderState,
@@ -887,6 +887,7 @@ impl Decoder {
                     let mut block_abt = 0u8;
 
                     let mut block = [0i16; 64];
+                    let mut ac_mask: u64 = 0;
                     // ⚠️ ABT 的第二个半块**每个块各有一份**（ffmpeg 是 `abt_block2[6][64]`，
                     // 而且**用完就 clear**）。共用一个缓冲会让「只解了第一个半块」的那些块
                     // （`sub_cbp == 1`）把**上一个块的**残差当自己的用 —— 输出会莫名其妙地
@@ -988,7 +989,7 @@ impl Decoder {
                                 &ZIGZAG
                             };
                             let rl = if luma { &rl_tables[rl_luma_i] } else { &rl_tables[rl_chroma_i] };
-                            decode_ac(&rl, 
+                            ac_mask = decode_ac_tracked(&rl, 
                                 &mut r,
                                 1,
                                 0,
@@ -1014,9 +1015,24 @@ impl Decoder {
                         // ---- 帧内 AC 反量化（`i = 1..=nCoeffs`，不含 DC）----
                         // 位置在 AC 预测**之后**、IDCT **之前**。超出范围的系数本来就是 0，
                         // 而这一步对 0 是恒等，所以直接扫 1..63 等价。
-                        // 没解 AC 且没做 AC 预测时 block[1..] 恒为 0，整趟跳过。
-                        if coded_flag || ac_pred {
+                        // 没做 AC 预测时只有 `decode_ac` 写过的位置非零 —— 按它返回的位图
+                        // 逐位处理，省掉对 63 个空位置的扫描与不可预测的分支。
+                        if ac_pred {
                             for i in 1..64usize {
+                                let v = block[i] as i32;
+                                if v != 0 {
+                                    block[i] = if v < 0 {
+                                        v * qmul - qadd
+                                    } else {
+                                        v * qmul + qadd
+                                    } as i16;
+                                }
+                            }
+                        } else if coded_flag {
+                            let mut m = ac_mask;
+                            while m != 0 {
+                                let i = m.trailing_zeros() as usize;
+                                m &= m - 1;
                                 let v = block[i] as i32;
                                 if v != 0 {
                                     block[i] = if v < 0 {

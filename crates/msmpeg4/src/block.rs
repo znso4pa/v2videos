@@ -95,7 +95,40 @@ pub fn decode_ac(
     scan: &[u8; 64],
     ctx: &mut AcCtx,
 ) -> Result<()> {
+    decode_ac_inner::<false>(rl, r, qmul, qadd, run_diff, start_i, block, scan, ctx)?;
+    Ok(())
+}
+
+/// 同 `decode_ac`，额外返回**写入过的自然序系数位图**（bit `idx` = `block[idx]` 被写过）。
+///
+/// 帧内块的反量化只处理这份掩码里的项，避免对 63 个恒为零的 AC 位置逐一判非零。
+pub(crate) fn decode_ac_tracked(
+    rl: &RlTable,
+    r: &mut BitReader,
+    qmul: i32,
+    qadd: i32,
+    run_diff: i32,
+    start_i: i32,
+    block: &mut [i16; 64],
+    scan: &[u8; 64],
+    ctx: &mut AcCtx,
+) -> Result<u64> {
+    decode_ac_inner::<true>(rl, r, qmul, qadd, run_diff, start_i, block, scan, ctx)
+}
+
+fn decode_ac_inner<const TRACK: bool>(
+    rl: &RlTable,
+    r: &mut BitReader,
+    qmul: i32,
+    qadd: i32,
+    run_diff: i32,
+    start_i: i32,
+    block: &mut [i16; 64],
+    scan: &[u8; 64],
+    ctx: &mut AcCtx,
+) -> Result<u64> {
     let mut i = start_i;
+    let mut mask = 0u64;
 
     loop {
         let (run, mut level) = match rl.decode_symbol_fast(r, qmul, qadd) {
@@ -222,13 +255,21 @@ pub fn decode_ac(
                 // ffmpeg 能解的流拒掉。
                 break;
             }
-            block[(scan[(i as usize) & 63] & 63) as usize] = level as i16;
+            let idx = (scan[(i as usize) & 63] & 63) as usize;
+            block[idx] = level as i16;
+            if TRACK {
+                mask |= 1u64 << idx;
+            }
             break;
         }
-        block[(scan[(i as usize) & 63] & 63) as usize] = level as i16;
+        let idx = (scan[(i as usize) & 63] & 63) as usize;
+        block[idx] = level as i16;
+        if TRACK {
+            mask |= 1u64 << idx;
+        }
     }
 
-    Ok(())
+    Ok(mask)
 }
 
 /// 解系数时的**版本相关上下文** —— 由调用方跨块持有。
