@@ -115,6 +115,13 @@ pub fn inv_trans_8x8_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
 
 /// 8×4 逆变换（用前 4 行 × 8 列，**直接写像素**）。
 pub fn inv_trans_8x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize, y: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon::inv_trans_8x4_neon(dst, stride, block, x, y);
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
     // 第一趟：4 行 × 8 列，落到局部 i16 缓冲（不再回写 block）。
     let mut tmp = [[0i16; 8]; 4];
     for i in 0..4usize {
@@ -159,6 +166,7 @@ pub fn inv_trans_8x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
         for (d, &v) in row.iter_mut().zip(out[r].iter()) {
             *d = add_clip(*d, v);
         }
+    }
     }
 }
 
@@ -239,6 +247,13 @@ pub fn inv_trans_4x8_dc(dst: &mut [u8], stride: usize, block: &[i16], x: usize, 
 
 /// 4×4 逆变换（用前 4 行 × 前 4 列，**直接写像素**）。
 pub fn inv_trans_4x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize, y: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon::inv_trans_4x4_neon(dst, stride, block, x, y);
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
     // 第一趟：4 行 × 4 列，落到局部 i16 缓冲（不再回写 block）。
     let mut tmp = [[0i16; 4]; 4];
     for r in 0..4usize {
@@ -268,6 +283,7 @@ pub fn inv_trans_4x4(dst: &mut [u8], stride: usize, block: &mut [i16], x: usize,
         for (d, &v) in row.iter_mut().zip(out[r].iter()) {
             *d = add_clip(*d, v);
         }
+    }
     }
 }
 

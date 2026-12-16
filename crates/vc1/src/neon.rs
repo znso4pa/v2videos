@@ -663,3 +663,283 @@ pub fn avg_block_rows(
         }
     }
 }
+
+
+/// 8×4 逆变换（第二趟 + 写像素用 NEON；第一趟标量）。
+/// 与 `idct::inv_trans_8x4` 逐像素一致：`>> 3` 落 i16 截断、`>> 7` 算术右移、
+/// `add_clip` 先夹 [-255,255] 再与像素相加（等价于直接 clamp）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn inv_trans_8x4_neon(
+    dst: &mut [u8],
+    stride: usize,
+    block: &[i16],
+    x: usize,
+    y: usize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut tmp = [[0i16; 8]; 4];
+        for i in 0..4usize {
+            let b = &block[i * 8..i * 8 + 8];
+            let s = |k: usize| i32::from(b[k]);
+            let (t1, t2, t3, t4) = (
+                12 * (s(0) + s(4)) + 4,
+                12 * (s(0) - s(4)) + 4,
+                16 * s(2) + 6 * s(6),
+                6 * s(2) - 16 * s(6),
+            );
+            let (t5, t6, t7, t8) = (t1 + t3, t2 + t4, t2 - t4, t1 - t3);
+            let (u1, u2, u3, u4) = (
+                16 * s(1) + 15 * s(3) + 9 * s(5) + 4 * s(7),
+                15 * s(1) - 4 * s(3) - 16 * s(5) - 9 * s(7),
+                9 * s(1) - 16 * s(3) + 4 * s(5) + 15 * s(7),
+                4 * s(1) - 9 * s(3) + 15 * s(5) - 16 * s(7),
+            );
+            tmp[i][0] = ((t5 + u1) >> 3) as i16;
+            tmp[i][1] = ((t6 + u2) >> 3) as i16;
+            tmp[i][2] = ((t7 + u3) >> 3) as i16;
+            tmp[i][3] = ((t8 + u4) >> 3) as i16;
+            tmp[i][4] = ((t8 - u4) >> 3) as i16;
+            tmp[i][5] = ((t7 - u3) >> 3) as i16;
+            tmp[i][6] = ((t6 - u2) >> 3) as i16;
+            tmp[i][7] = ((t5 - u1) >> 3) as i16;
+        }
+        let c17 = vdupq_n_s32(17);
+        let c22 = vdupq_n_s32(22);
+        let c10 = vdupq_n_s32(10);
+        let c64 = vdupq_n_s32(64);
+        // 一次吃两批（各 4 列）：s*_l 是列 0..3，s*_h 是列 4..7。
+        let load = |k: usize| {
+            let v = vld1q_s16((tmp.as_ptr() as *const i16).add(k * 8));
+            (vmovl_s16(vget_low_s16(v)), vmovl_s16(vget_high_s16(v)))
+        };
+        let (s0l, s0h) = load(0);
+        let (s1l, s1h) = load(1);
+        let (s2l, s2h) = load(2);
+        let (s3l, s3h) = load(3);
+        let calc = |s0: int32x4_t, s1: int32x4_t, s2: int32x4_t, s3: int32x4_t| {
+            let t1 = vaddq_s32(vmulq_s32(vaddq_s32(s0, s2), c17), c64);
+            let t2 = vaddq_s32(vmulq_s32(vsubq_s32(s0, s2), c17), c64);
+            let t3 = vaddq_s32(vmulq_s32(s1, c22), vmulq_s32(s3, c10));
+            let t4 = vsubq_s32(vmulq_s32(s3, c22), vmulq_s32(s1, c10));
+            (
+                vshrq_n_s32(vaddq_s32(t1, t3), 7),
+                vshrq_n_s32(vsubq_s32(t2, t4), 7),
+                vshrq_n_s32(vaddq_s32(t2, t4), 7),
+                vshrq_n_s32(vsubq_s32(t1, t3), 7),
+            )
+        };
+        let (o0l, o0h, o1l, o1h);
+        let (o2l, o2h, o3l, o3h);
+        {
+            let (a, b, c, d) = calc(s0l, s1l, s2l, s3l);
+            o0l = a;
+            o1l = b;
+            o2l = c;
+            o3l = d;
+        }
+        {
+            let (a, b, c, d) = calc(s0h, s1h, s2h, s3h);
+            o0h = a;
+            o1h = b;
+            o2h = c;
+            o3h = d;
+        }
+        let rows_l = [o0l, o1l, o2l, o3l];
+        let rows_h = [o0h, o1h, o2h, o3h];
+        let neg255 = vdupq_n_s32(-255);
+        let pos255 = vdupq_n_s32(255);
+        for r in 0..4usize {
+            let lo = vminq_s32(vmaxq_s32(rows_l[r], neg255), pos255);
+            let hi = vminq_s32(vmaxq_s32(rows_h[r], neg255), pos255);
+            let o16 = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+            let off = (y + r) * stride + x;
+            let d8 = vld1_u8(dst.as_ptr().add(off));
+            let d16 = vreinterpretq_s16_u16(vmovl_u8(d8));
+            let sum = vaddq_s16(o16, d16);
+            vst1_u8(dst.as_mut_ptr().add(off), vqmovun_s16(sum));
+        }
+    }
+}
+
+/// 4×4 逆变换（第二趟 + 写像素用 NEON；第一趟标量）。
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub fn inv_trans_4x4_neon(
+    dst: &mut [u8],
+    stride: usize,
+    block: &[i16],
+    x: usize,
+    y: usize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut tmp = [[0i16; 4]; 4];
+        for r in 0..4usize {
+            let b = &block[r * 8..r * 8 + 4];
+            let s = |k: usize| i32::from(b[k]);
+            let (t1, t2) = (17 * (s(0) + s(2)) + 4, 17 * (s(0) - s(2)) + 4);
+            let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
+            tmp[r][0] = ((t1 + t3) >> 3) as i16;
+            tmp[r][1] = ((t2 - t4) >> 3) as i16;
+            tmp[r][2] = ((t2 + t4) >> 3) as i16;
+            tmp[r][3] = ((t1 - t3) >> 3) as i16;
+        }
+        let c17 = vdupq_n_s32(17);
+        let c22 = vdupq_n_s32(22);
+        let c10 = vdupq_n_s32(10);
+        let c64 = vdupq_n_s32(64);
+        let s0 = vmovl_s16(vld1_s16((tmp.as_ptr() as *const i16).add(0)));
+        let s1 = vmovl_s16(vld1_s16((tmp.as_ptr() as *const i16).add(4)));
+        let s2 = vmovl_s16(vld1_s16((tmp.as_ptr() as *const i16).add(8)));
+        let s3 = vmovl_s16(vld1_s16((tmp.as_ptr() as *const i16).add(12)));
+        let t1 = vaddq_s32(vmulq_s32(vaddq_s32(s0, s2), c17), c64);
+        let t2 = vaddq_s32(vmulq_s32(vsubq_s32(s0, s2), c17), c64);
+        let t3 = vaddq_s32(vmulq_s32(s1, c22), vmulq_s32(s3, c10));
+        let t4 = vsubq_s32(vmulq_s32(s3, c22), vmulq_s32(s1, c10));
+        let outs = [
+            vshrq_n_s32(vaddq_s32(t1, t3), 7),
+            vshrq_n_s32(vsubq_s32(t2, t4), 7),
+            vshrq_n_s32(vaddq_s32(t2, t4), 7),
+            vshrq_n_s32(vsubq_s32(t1, t3), 7),
+        ];
+        let neg255 = vdupq_n_s32(-255);
+        let pos255 = vdupq_n_s32(255);
+        for r in 0..4usize {
+            let v = vminq_s32(vmaxq_s32(outs[r], neg255), pos255);
+            let o16 = vcombine_s16(vmovn_s32(v), vdup_n_s16(0));
+            let off = (y + r) * stride + x;
+            let mut src = [0u8; 8];
+            src[..4].copy_from_slice(&dst[off..off + 4]);
+            let d8 = vld1_u8(src.as_ptr());
+            let d16 = vreinterpretq_s16_u16(vmovl_u8(d8));
+            let sum = vqmovun_s16(vaddq_s16(o16, d16));
+            let out: [u8; 8] = std::mem::transmute(sum);
+            dst[off..off + 4].copy_from_slice(&out[..4]);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod inv_trans_tests {
+    use super::*;
+
+    fn add_clip(d: u8, v: i32) -> u8 {
+        (i32::from(d) + v).clamp(0, 255) as u8
+    }
+
+    fn ref_8x4(dst: &mut [u8], stride: usize, block: &[i16], x: usize, y: usize) {
+        let mut tmp = [[0i16; 8]; 4];
+        for i in 0..4usize {
+            let b = &block[i * 8..i * 8 + 8];
+            let s = |k: usize| i32::from(b[k]);
+            let (t1, t2, t3, t4) = (
+                12 * (s(0) + s(4)) + 4,
+                12 * (s(0) - s(4)) + 4,
+                16 * s(2) + 6 * s(6),
+                6 * s(2) - 16 * s(6),
+            );
+            let (t5, t6, t7, t8) = (t1 + t3, t2 + t4, t2 - t4, t1 - t3);
+            let (u1, u2, u3, u4) = (
+                16 * s(1) + 15 * s(3) + 9 * s(5) + 4 * s(7),
+                15 * s(1) - 4 * s(3) - 16 * s(5) - 9 * s(7),
+                9 * s(1) - 16 * s(3) + 4 * s(5) + 15 * s(7),
+                4 * s(1) - 9 * s(3) + 15 * s(5) - 16 * s(7),
+            );
+            tmp[i][0] = ((t5 + u1) >> 3) as i16;
+            tmp[i][1] = ((t6 + u2) >> 3) as i16;
+            tmp[i][2] = ((t7 + u3) >> 3) as i16;
+            tmp[i][3] = ((t8 + u4) >> 3) as i16;
+            tmp[i][4] = ((t8 - u4) >> 3) as i16;
+            tmp[i][5] = ((t7 - u3) >> 3) as i16;
+            tmp[i][6] = ((t6 - u2) >> 3) as i16;
+            tmp[i][7] = ((t5 - u1) >> 3) as i16;
+        }
+        let mut out = [[0i32; 8]; 4];
+        for i in 0..8usize {
+            let s = |k: usize| i32::from(tmp[k][i]);
+            let (t1, t2) = (17 * (s(0) + s(2)) + 64, 17 * (s(0) - s(2)) + 64);
+            let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
+            out[0][i] = (t1 + t3) >> 7;
+            out[1][i] = (t2 - t4) >> 7;
+            out[2][i] = (t2 + t4) >> 7;
+            out[3][i] = (t1 - t3) >> 7;
+        }
+        for r in 0..4usize {
+            let off = (y + r) * stride + x;
+            for (c, &v) in out[r].iter().enumerate() {
+                dst[off + c] = add_clip(dst[off + c], v);
+            }
+        }
+    }
+
+    fn ref_4x4(dst: &mut [u8], stride: usize, block: &[i16], x: usize, y: usize) {
+        let mut tmp = [[0i16; 4]; 4];
+        for r in 0..4usize {
+            let b = &block[r * 8..r * 8 + 4];
+            let s = |k: usize| i32::from(b[k]);
+            let (t1, t2) = (17 * (s(0) + s(2)) + 4, 17 * (s(0) - s(2)) + 4);
+            let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
+            tmp[r][0] = ((t1 + t3) >> 3) as i16;
+            tmp[r][1] = ((t2 - t4) >> 3) as i16;
+            tmp[r][2] = ((t2 + t4) >> 3) as i16;
+            tmp[r][3] = ((t1 - t3) >> 3) as i16;
+        }
+        let mut out = [[0i32; 4]; 4];
+        for i in 0..4usize {
+            let s = |k: usize| i32::from(tmp[k][i]);
+            let (t1, t2) = (17 * (s(0) + s(2)) + 64, 17 * (s(0) - s(2)) + 64);
+            let (t3, t4) = (22 * s(1) + 10 * s(3), 22 * s(3) - 10 * s(1));
+            out[0][i] = (t1 + t3) >> 7;
+            out[1][i] = (t2 - t4) >> 7;
+            out[2][i] = (t2 + t4) >> 7;
+            out[3][i] = (t1 - t3) >> 7;
+        }
+        for r in 0..4usize {
+            let off = (y + r) * stride + x;
+            for (c, &v) in out[r].iter().enumerate() {
+                dst[off + c] = add_clip(dst[off + c], v);
+            }
+        }
+    }
+
+    #[test]
+    fn neon_abt_matches_scalar() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for case in 0..200 {
+            let mut block = [0i16; 64];
+            for (i, v) in block.iter_mut().enumerate() {
+                let r = next();
+                *v = if case % 7 == 0 {
+                    if i % 2 == 0 { i16::MIN } else { i16::MAX }
+                } else {
+                    ((r >> 16) as i16) / 8
+                };
+            }
+            let mut base = vec![0u8; 32 * 32];
+            for p in base.iter_mut() {
+                *p = next() as u8;
+            }
+            let xs = [0usize, 4, 8, 16, 24];
+            for &x in &xs {
+                for &y in &[0usize, 4, 8] {
+                    let mut a = base.clone();
+                    let mut b = base.clone();
+                    inv_trans_8x4_neon(&mut a, 32, &block, x, y);
+                    ref_8x4(&mut b, 32, &block, x, y);
+                    assert_eq!(a, b, "8x4 case={case} x={x} y={y}");
+                    let mut a = base.clone();
+                    let mut b = base.clone();
+                    inv_trans_4x4_neon(&mut a, 32, &block, x, y);
+                    ref_4x4(&mut b, 32, &block, x, y);
+                    assert_eq!(a, b, "4x4 case={case} x={x} y={y}");
+                }
+            }
+        }
+    }
+}
