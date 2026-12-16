@@ -75,10 +75,15 @@ fn bob_plane(src: &[u8], w: usize, h: usize, field: Field) -> Vec<u8> {
         }
         let up = if y > 0 { y - 1 } else { y + 1 };
         let down = if y + 1 < h { y + 1 } else { y - 1 };
-        for x in 0..w {
-            let a = u32::from(src[up * w + x]);
-            let b = u32::from(src[down * w + x]);
-            dst[x] = ((a + b + 1) / 2) as u8;
+        let up_row = &src[up * w..up * w + w];
+        let down_row = &src[down * w..down * w + w];
+        // (a+b+1)/2 的逐字节等价式：a|b − (a^b)>>1，无溢出且可按字节向量化。
+        for ((o, &a), &b) in dst
+            .iter_mut()
+            .zip(up_row.iter())
+            .zip(down_row.iter())
+        {
+            *o = (a | b) - ((a ^ b) >> 1);
         }
     }
     out
