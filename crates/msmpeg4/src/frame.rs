@@ -138,6 +138,18 @@ pub struct Decoder {
     hdr_state: HeaderState,
     /// 上一帧的内部（宏块对齐、未裁剪）平面。
     prev: Option<Planes>,
+    /// 再上一帧的平面缓冲：与 `prev` 轮换复用，省掉每帧释放/重分配约 1.4 MB。
+    /// 每帧所有宏块都会写满三块平面（帧内 `idct_put` 覆盖、帧间 MC 铺底），所以不用清零。
+    scratch_planes: Option<Planes>,
+    /// 逐帧的 DC/AC/编码块/MV 预测网格 —— 复用同一份缓冲，只按帧重置。
+    dc_luma: Grid<i16>,
+    dc_cb: Grid<i16>,
+    dc_cr: Grid<i16>,
+    ac_luma: Grid<AcVal>,
+    ac_cb: Grid<AcVal>,
+    ac_cr: Grid<AcVal>,
+    coded: Grid<u8>,
+    mv_grid: Grid<(i32, i32)>,
     /// `no_rounding`：半像素 MC 用不用带舍入的平均。
     no_rounding: bool,
     /// `flipflop_rounding`：只由 I 帧尾部的 ext header 更新。
@@ -295,6 +307,15 @@ impl Decoder {
             wmv2: None,
             hdr_state: HeaderState::default(),
             prev: None,
+            scratch_planes: None,
+            dc_luma: Grid::default(),
+            dc_cb: Grid::default(),
+            dc_cr: Grid::default(),
+            ac_luma: Grid::default(),
+            ac_cb: Grid::default(),
+            ac_cr: Grid::default(),
+            coded: Grid::default(),
+            mv_grid: Grid::default(),
             no_rounding: false,
             flipflop_rounding: false,
             frames: 0,
@@ -528,12 +549,15 @@ impl Decoder {
             }
         }
 
-        let mut out = Planes {
-            pw,
-            ph,
-            y: vec![0u8; pw * ph],
-            u: vec![0u8; (pw / 2) * (ph / 2)],
-            v: vec![0u8; (pw / 2) * (ph / 2)],
+        let mut out = match self.scratch_planes.take() {
+            Some(p) if p.pw == pw && p.ph == ph => p,
+            _ => Planes {
+                pw,
+                ph,
+                y: vec![0u8; pw * ph],
+                u: vec![0u8; (pw / 2) * (ph / 2)],
+                v: vec![0u8; (pw / 2) * (ph / 2)],
+            },
         };
 
         // DC 预测的**边界初值是 1024** —— 不是 0。用 0 会让第一个块的预测值算成 0，
@@ -542,17 +566,25 @@ impl Decoder {
         // 每帧重建是**等价**的：DC 预测器虽然可以跨帧保留，但每个宏块要么是帧内
         // （写自己的槽），要么是非帧内（把槽清回 1024），所以每帧结束时所有槽都落在
         // 「本帧写过」或「1024」两种状态之一。
-        let mut dc_luma: Grid<i16> = Grid::with_init(2 * mb_w, 2 * mb_h, 1024);
-        let mut dc_cb: Grid<i16> = Grid::with_init(mb_w, mb_h, 1024);
-        let mut dc_cr: Grid<i16> = Grid::with_init(mb_w, mb_h, 1024);
-        let mut ac_luma: Grid<AcVal> = Grid::new(2 * mb_w, 2 * mb_h);
-        let mut ac_cb: Grid<AcVal> = Grid::new(mb_w, mb_h);
-        let mut ac_cr: Grid<AcVal> = Grid::new(mb_w, mb_h);
-        let mut coded: Grid<u8> = Grid::new(2 * mb_w, 2 * mb_h);
+        let mut dc_luma: Grid<i16> = std::mem::take(&mut self.dc_luma);
+        dc_luma.reset(2 * mb_w, 2 * mb_h, 1024);
+        let mut dc_cb: Grid<i16> = std::mem::take(&mut self.dc_cb);
+        dc_cb.reset(mb_w, mb_h, 1024);
+        let mut dc_cr: Grid<i16> = std::mem::take(&mut self.dc_cr);
+        dc_cr.reset(mb_w, mb_h, 1024);
+        let mut ac_luma: Grid<AcVal> = std::mem::take(&mut self.ac_luma);
+        ac_luma.reset(2 * mb_w, 2 * mb_h, AcVal::default());
+        let mut ac_cb: Grid<AcVal> = std::mem::take(&mut self.ac_cb);
+        ac_cb.reset(mb_w, mb_h, AcVal::default());
+        let mut ac_cr: Grid<AcVal> = std::mem::take(&mut self.ac_cr);
+        ac_cr.reset(mb_w, mb_h, AcVal::default());
+        let mut coded: Grid<u8> = std::mem::take(&mut self.coded);
+        coded.reset(2 * mb_w, 2 * mb_h, 0);
         // MV 预测网格：每个宏块一格，边框 0。邻居是 **A=左、B=上、C=右上** ——
         // 注意**不是**常见的「左 / 左上 / 上」；这个差别只有中值恰好卡在中间时才暴露，
         // 光靠读代码很容易漏（实测踩过）。
-        let mut mv_grid: Grid<(i32, i32)> = Grid::new(mb_w, mb_h);
+        let mut mv_grid: Grid<(i32, i32)> = std::mem::take(&mut self.mv_grid);
+        mv_grid.reset(mb_w, mb_h, (0, 0));
 
         let mut r = BitReader::new(data);
         r.skip(used_bits as u32)?;
@@ -1151,8 +1183,18 @@ impl Decoder {
             };
         }
 
-        // 留作下一帧的参考（未裁剪的那份）
-        self.prev = Some(Planes {
+        // 网格留着给下一帧复用（元素已被本帧写过，下一帧开头会整体重置）。
+        self.dc_luma = dc_luma;
+        self.dc_cb = dc_cb;
+        self.dc_cr = dc_cr;
+        self.ac_luma = ac_luma;
+        self.ac_cb = ac_cb;
+        self.ac_cr = ac_cr;
+        self.coded = coded;
+        self.mv_grid = mv_grid;
+
+        // 留作下一帧的参考（未裁剪的那份）；旧的参考帧留着当下一帧的复用缓冲。
+        self.scratch_planes = self.prev.replace(Planes {
             pw,
             ph,
             y: std::mem::take(&mut out.y),

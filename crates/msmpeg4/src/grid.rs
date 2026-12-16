@@ -13,6 +13,15 @@ pub(crate) struct Grid<T> {
     pub(crate) data: Vec<T>,
 }
 
+impl<T> Default for Grid<T> {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            data: Vec::new(),
+        }
+    }
+}
+
 impl<T: Copy + Default> Grid<T> {
     pub(crate) fn new(w: usize, h: usize) -> Self {
         Self::with_init(w, h, T::default())
